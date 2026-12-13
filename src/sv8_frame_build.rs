@@ -515,8 +515,8 @@ mod tests {
         let frame = build_sv8_stereo_frame(&mono, &mono, 28, &settings).unwrap();
         assert!(frame.ms_flags.iter().all(|&f| !f));
         // Both channels carry the (identical) signal.
-        for b in 0..frame.nbands as usize {
-            assert_eq!(frame.res[b][0], frame.res[b][1]);
+        for res in &frame.res[..frame.nbands as usize] {
+            assert_eq!(res[0], res[1]);
         }
     }
 

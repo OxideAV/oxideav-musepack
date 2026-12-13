@@ -302,8 +302,8 @@ mod tests {
                 let q = quantize_band(bt, &samples).unwrap();
                 let mut recon = [0.0_f64; SAMPLES_PER_BAND];
                 reconstruct_sv8_band_absolute(bt, &q.levels, q.scf, &mut recon).unwrap();
-                for g in 0..SCF_GRANULES_PER_BAND {
-                    let step = quant_step(bt, q.scf[g]).unwrap();
+                for (g, &scale) in q.scf.iter().enumerate() {
+                    let step = quant_step(bt, scale).unwrap();
                     for k in g * SAMPLES_PER_GRANULE..(g + 1) * SAMPLES_PER_GRANULE {
                         let err = (recon[k] - samples[k]).abs();
                         assert!(

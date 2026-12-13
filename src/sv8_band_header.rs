@@ -660,13 +660,13 @@ mod tests {
     fn used_subbands_decodes_bands_table_codewords() {
         // Each row of the bands table decodes to a used-subbands count
         // in 0..=32; the walker must surface exactly that count.
-        for r in 0..SV8_BANDS_TABLE.lengths.len() {
+        for (r, e) in SV8_BANDS_TABLE.lengths.iter().enumerate() {
             let want = symbol_for_row(&SV8_BANDS_TABLE, r);
             assert!(
                 (0..=32).contains(&want),
                 "bands row {r} symbol {want} must be a 0..=32 count",
             );
-            let e = SV8_BANDS_TABLE.lengths[r];
+
             let mut p = BitPacker::new();
             p.push(e.code, e.length);
             let bytes = p.finish();
@@ -937,8 +937,7 @@ mod tests {
         // One band: ctx 0 (`res-1`), value wrapped to the signed ring.
         // Use every res-1 row so the wrap is exercised across the full
         // 0..=16 raw alphabet (the row whose symbol is 16 must yield −1).
-        for row in 0..SV8_RES_1_TABLE.lengths.len() {
-            let e = SV8_RES_1_TABLE.lengths[row];
+        for (row, e) in SV8_RES_1_TABLE.lengths.iter().enumerate() {
             let mut p = BitPacker::new();
             p.push(e.code, e.length);
             let bytes = p.finish();
@@ -1225,7 +1224,7 @@ mod tests {
     fn nonkey_max_used_band_folds_delta_and_wraps_above_32() {
         // canon(Bands) row 0 is the shortest codeword; compute its delta
         // and verify last_max_band + delta (wrapped) equals the result.
-        for row in 0..SV8_BANDS_TABLE.lengths.len() {
+        for (row, e) in SV8_BANDS_TABLE.lengths.iter().enumerate() {
             let delta = symbol_for_row(&SV8_BANDS_TABLE, row) as i32;
             for last in [0u8, 10, 32] {
                 let mut expected = last as i32 + delta;
@@ -1235,7 +1234,7 @@ mod tests {
                 if !(0..=32).contains(&expected) {
                     continue; // a defensive-reject combo; skip here
                 }
-                let e = SV8_BANDS_TABLE.lengths[row];
+
                 let mut p = BitPacker::new();
                 p.push(e.code, e.length);
                 let bytes = p.finish();
