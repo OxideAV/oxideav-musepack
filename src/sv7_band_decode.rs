@@ -364,7 +364,7 @@ fn widen_into(src: &[i8; SAMPLES_PER_BAND], dst: &mut [i32; SAMPLES_PER_BAND]) {
 /// escape) write `out` directly; the arms that produce signed `i8`
 /// levels (the two grouped cases and the per-sample Huffman cases) are
 /// decoded into a scratch `[i8; 36]` and widened into `out` via
-/// [`widen_into`].
+/// `widen_into`.
 ///
 /// # Context knob
 ///

@@ -38,7 +38,7 @@
 //! the CNS-bearing `cns-pns` fixture — consumes **exactly** its
 //! declared 20-bit prefix bit count.
 //!
-//! # The SCF[0] reference — per-band memory across frames
+//! # The `SCF[0]` reference — per-band memory across frames
 //!
 //! The `SCF[0]` delta reference is the **same subband's `SCF[2]` from
 //! the previous frame**, held per channel ([`Sv7ScfMemory`],

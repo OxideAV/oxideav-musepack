@@ -134,7 +134,7 @@
 //! sets it to `±1` (`requant-quantizer-offset-Dc` pins `D = 1` for
 //! `band_type` 1, so the only non-zero levels are `{−1, +1}`).
 //! [`decode_sv8_sparse_band`] wires this end to end; the enumerative
-//! coder ([`enum_decode_subset`]) and its phased-binary index read are
+//! coder (`enum_decode_subset`) and its phased-binary index read are
 //! both pinned by §6.5 (binomial code space, `bitlen − 1` bits with a
 //! conditional extra "lost-codes" bit, then a combinadic peel). All
 //! arithmetic is computed (binomial recurrence) — no new tables.
@@ -391,7 +391,7 @@ fn decode_sparse_group(
 ///    alphabet `0..=18`, exactly one count per group of 18 — the fact
 ///    earlier rounds could not reconcile with the older "18-flag
 ///    bitmap" reading and that §6.4.1 now resolves);
-/// 2. [`decode_sparse_group`] reads the §6.5 enumerative
+/// 2. `decode_sparse_group` reads the §6.5 enumerative
 ///    position-selection codeword plus one sign bit per present
 ///    position, filling that half with values in `{−1, 0, +1}`.
 ///

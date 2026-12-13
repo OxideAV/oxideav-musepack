@@ -218,7 +218,7 @@
 //!   ([`sv7_stereo_frame::Sv7ScfMemory`]), CNS bands carrying the SCF
 //!   layer, and the corpus-pinned absolute reconstruction
 //!   ([`reconstruct::reconstruct_sv7_band_absolute`]). Every previously
-//!   GAP layout fact (pass order, SCF[0] reference, absolute gain, M/S
+//!   GAP layout fact (pass order, `SCF[0]` reference, absolute gain, M/S
 //!   arithmetic) is pinned by the `tests/fixtures/sv7/` corpus: all 72
 //!   fixture frames consume exactly their 20-bit-prefix bit budgets and
 //!   the decoded PCM matches the FFmpeg oracle to ±1 LSB.

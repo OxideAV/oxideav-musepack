@@ -17,7 +17,7 @@
 //! pinned `L = M + S` / `R = M − S` undo is a decode-side concern.
 //!
 //! Source-of-record: `docs/audio/musepack/spec/musepack-headers-and-coding.md`
-//! §5.1–§5.5; pass layout + SCF[0] reference fixture-corpus-pinned (see
+//! §5.1–§5.5; pass layout + `SCF[0]` reference fixture-corpus-pinned (see
 //! [`crate::sv7_stereo_frame`]). Round-tripped against the decoder in
 //! the tests below.
 

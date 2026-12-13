@@ -47,13 +47,13 @@
 //!   Res-table context is selected by "whether the band-above `Res`
 //!   exceeds 2" (`> 2` ⇒ `res-2` / ctx 1, else `res-1` / ctx 0). The
 //!   **top** used band has no band above and reads from ctx 0. This is
-//!   no longer a caller closure — see [`res_ctx_for_above`].
+//!   no longer a caller closure — see `res_ctx_for_above`.
 //! - **The raw-`res`-symbol → §3.4 `band_type` remap.** §6.2: bands are
 //!   decoded **top-down**; the top band's raw value is the band_type
 //!   after "values > 15 wrap by −17 (signed range)", and each lower
 //!   band folds `Res[n] = canon(Res, ctx) + Res[n+1]`, re-wrapped the
 //!   same way. So the staged `0..=16` raw alphabet maps onto the signed
-//!   `-1..=15` band_type ring directly via [`wrap_res`] + the delta
+//!   `-1..=15` band_type ring directly via `wrap_res` + the delta
 //!   fold — no separate offset/escape table is needed. The grounded
 //!   walk therefore returns signed `i8` band_types ready for
 //!   [`crate::sv8_band_decode::sv8_band_type_case`].
@@ -303,7 +303,7 @@ pub fn decode_nonkey_max_used_band(reader: &mut Sv7BitReader<'_>, last_max_band:
 ///    M/S). `cnt == 0` ⇒ no flags set; `cnt == tot` ⇒ all set; both
 ///    read no enumerative bits.
 /// 2. Otherwise a §6.5 enumerative codeword
-///    ([`crate::sv8_sample_decode::enum_decode_subset`]) selects
+///    (`crate::sv8_sample_decode::enum_decode_subset`) selects
 ///    `min(cnt, tot − cnt)` positions of `tot`; when `cnt > tot / 2`
 ///    the coder named the *complement* (the smaller subset is always
 ///    coded), so the mask is bit-inverted within the `tot`-bit field.
@@ -442,14 +442,14 @@ const fn res_ctx_for_above(above: i8) -> u8 {
 /// - **Top band first, downward.** Bands are decoded from the highest
 ///   coded index down to band 0. The **top** used band reads its res
 ///   VLC from **context 0** (`sv8-canonical-res-1`); its raw value is
-///   wrapped to the signed `band_type` ring by [`wrap_res`] (raw `16`
+///   wrapped to the signed `band_type` ring by `wrap_res` (raw `16`
 ///   ⇒ `-1`).
 /// - **Lower bands delta off the band above.** For each band below the
-///   top, the res-table context is [`res_ctx_for_above`] of the
+///   top, the res-table context is `res_ctx_for_above` of the
 ///   *already-decoded band above* (`above > 2` ⇒ ctx 1, else ctx 0);
 ///   the decoded raw value is added to the band-above `band_type`
 ///   (`canon(Res, ctx) + Res[n+1]`) and the sum re-wrapped by
-///   [`wrap_res`].
+///   `wrap_res`.
 ///
 /// The returned `Vec` is in **ascending band order** (`out[0]` = band
 /// 0, the lowest), holding the signed `band_type` ready to feed
@@ -510,7 +510,7 @@ pub fn decode_band_resolutions_grounded(
 /// two channels **interleaved per band** (left `Res` then right `Res`
 /// at each band before moving down), and each channel folds its own
 /// delta chain — the channel's res-table context comes from *that
-/// channel's* band-above `Res` ([`res_ctx_for_above`]), its delta adds
+/// channel's* band-above `Res` (`res_ctx_for_above`), its delta adds
 /// onto *that channel's* band-above value, and every intermediate is
 /// re-wrapped by the §6.2 signed ring ("values > 15 wrap by −17").
 /// The top band reads both channels from context 0.

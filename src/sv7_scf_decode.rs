@@ -150,7 +150,7 @@ fn read_scf_index(reader: &mut Sv7BitReader<'_>, reference: i32) -> Result<i32> 
 /// - `SCF[2]`: coded (Δ vs `SCF[1]`) for SCFI `0`/`2`; copied from
 ///   `SCF[1]` for SCFI `1`/`3`.
 ///
-/// Each *coded* index uses [`read_scf_index`], so the §5.3 `idx == 8`
+/// Each *coded* index uses `read_scf_index`, so the §5.3 `idx == 8`
 /// raw-6-bit absolute escape applies to every coded index including
 /// `SCF[0]`.
 ///
