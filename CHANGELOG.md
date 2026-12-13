@@ -6,6 +6,15 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.0.5](https://github.com/OxideAV/oxideav-musepack/compare/v0.0.4...v0.0.5) - 2026-12-13
+
+### Other
+
+- Use iterator-based loops for strict Clippy on Rust 1.100
+- Repair rustdoc links and mark literal notation as code
+- API hygiene: non_exhaustive settings / results / enums, hidden kernels
+- edition 2024, MSRV 1.95
+
 ### Added
 
 - `with_<field>` builder setters on `MusepackEncoderOptions`,
