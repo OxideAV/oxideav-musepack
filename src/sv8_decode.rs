@@ -146,8 +146,7 @@ pub fn decode_sv8_stream(input: &[u8]) -> Result<Sv8DecodedStream> {
                     // nothing the totals ask for; skip it.
                     continue;
                 }
-                let packet_pcm = dec.decode_audio_packet(ap.payload_bytes(), frames)?;
-                pcm.extend_from_slice(&packet_pcm);
+                dec.decode_audio_packet_into(ap.payload_bytes(), frames, &mut pcm)?;
                 frames_remaining -= frames;
                 audio_packets += 1;
             }

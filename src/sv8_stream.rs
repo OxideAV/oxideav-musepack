@@ -68,6 +68,7 @@
 //!   (`block_power` → frames-per-`AP`), §4 (SV8 byte-natural), §6.
 
 use crate::cns::CnsPrng;
+use crate::frame_reconstruct::SubbandMatrix;
 use crate::huffman::Sv7BitReader;
 use crate::ms_stereo::undo_ms_stereo_pinned;
 use crate::sh_header::StreamHeaderFields;
@@ -282,6 +283,26 @@ impl Sv8StreamDecoder {
     /// [`reconstruct_sv8_stereo_frame`] plus the §2.6 M/S undo and
     /// synthesis bounds (unreachable for a well-formed stream).
     pub fn decode_audio_packet(&mut self, payload: &[u8], frames: u64) -> Result<Vec<f64>> {
+        // Pre-allocate for the common packet sizes only: a hostile
+        // caller-side `frames` (e.g. a max block_power on a truncated
+        // payload) must not commit hundreds of MB before the first
+        // frame decode fails.
+        let nch = usize::from(self.channels);
+        let mut pcm =
+            Vec::with_capacity((frames as usize).min(64) * SAMPLES_PER_FRAME_PER_CHANNEL * nch);
+        self.decode_audio_packet_into(payload, frames, &mut pcm)?;
+        Ok(pcm)
+    }
+
+    /// [`Self::decode_audio_packet`] appending to `pcm` instead of
+    /// returning a fresh vector. On error `pcm` keeps the frames
+    /// decoded before the failing one.
+    pub(crate) fn decode_audio_packet_into(
+        &mut self,
+        payload: &[u8],
+        frames: u64,
+        pcm: &mut Vec<f64>,
+    ) -> Result<()> {
         // The canonical decoder always peeks a 16-bit window; the last
         // codeword of an exactly-sized payload needs slack bytes to
         // peek into (a valid prefix code never *consumes* past its
@@ -296,13 +317,6 @@ impl Sv8StreamDecoder {
         // Max_used_Band reference restart.
         self.state.reset();
 
-        let nch = usize::from(self.channels);
-        // Pre-allocate for the common packet sizes only: a hostile
-        // caller-side `frames` (e.g. a max block_power on a truncated
-        // payload) must not commit hundreds of MB before the first
-        // frame decode fails.
-        let mut pcm =
-            Vec::with_capacity((frames as usize).min(64) * SAMPLES_PER_FRAME_PER_CHANNEL * nch);
         let mut f = 0u64;
         loop {
             if f >= frames {
@@ -331,20 +345,31 @@ impl Sv8StreamDecoder {
             )?;
             let mut stereo = reconstruct_sv8_stereo_frame(&frame)?;
             undo_ms_stereo_pinned(&mut stereo, &frame.ms_flags)?;
-            let left = self.synthesis.synthesize_channel_frame(0, &stereo[0])?;
-            let right = self.synthesis.synthesize_channel_frame(1, &stereo[1])?;
-            if nch == 2 {
-                for (&l, &r) in left.iter().zip(right.iter()) {
-                    pcm.push(l);
-                    pcm.push(r);
-                }
-            } else {
-                pcm.extend_from_slice(&left);
-            }
+            self.append_frame(&stereo[0], &stereo[1], pcm)?;
             self.frames_decoded += 1;
             f += 1;
         }
-        Ok(pcm)
+        Ok(())
+    }
+
+    /// Run the filterbank over one frame's two channel matrices and
+    /// append the output — interleaved for a stereo stream, the left
+    /// channel alone for a mono one — to `pcm`.
+    ///
+    /// A mono stream never outputs its second body channel, so that
+    /// channel's filter is not run at all: its state can never reach
+    /// the output.
+    fn append_frame(
+        &mut self,
+        left: &SubbandMatrix,
+        right: &SubbandMatrix,
+        pcm: &mut Vec<f64>,
+    ) -> Result<()> {
+        if self.channels == 2 {
+            self.synthesis.append_stereo_frame(left, right, pcm)
+        } else {
+            self.synthesis.append_channel_frame(0, left, pcm)
+        }
     }
 
     /// Synthesize one **drain frame**: run both persistent filters
@@ -366,18 +391,10 @@ impl Sv8StreamDecoder {
     /// decoder always holds two filters).
     pub fn drain_frame(&mut self) -> Result<Vec<f64>> {
         let zero = crate::frame_reconstruct::zero_subband_matrix();
-        let left = self.synthesis.synthesize_channel_frame(0, &zero)?;
-        let right = self.synthesis.synthesize_channel_frame(1, &zero)?;
-        if self.channels == 2 {
-            let mut pcm = Vec::with_capacity(2 * SAMPLES_PER_FRAME_PER_CHANNEL);
-            for (&l, &r) in left.iter().zip(right.iter()) {
-                pcm.push(l);
-                pcm.push(r);
-            }
-            Ok(pcm)
-        } else {
-            Ok(left.to_vec())
-        }
+        let mut pcm =
+            Vec::with_capacity(usize::from(self.channels) * SAMPLES_PER_FRAME_PER_CHANNEL);
+        self.append_frame(&zero, &zero, &mut pcm)?;
+        Ok(pcm)
     }
 }
 

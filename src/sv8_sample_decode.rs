@@ -209,6 +209,37 @@ pub(crate) const fn binomial(n: u32, k: u32) -> u32 {
     if k > n {
         return 0;
     }
+    if n as usize <= BINOMIAL_MAX_N {
+        return BINOMIALS[n as usize][k as usize];
+    }
+    binomial_by_recurrence(n, k)
+}
+
+/// Largest `n` the §6.5 coder asks for (a 32-band M/S bitmap).
+const BINOMIAL_MAX_N: usize = 32;
+
+/// `BINOMIALS[n][k] = C(n, k)` for `n, k ≤ 32`, filled at compile time
+/// from the multiplicative recurrence (zero where `k > n`).
+static BINOMIALS: [[u32; BINOMIAL_MAX_N + 1]; BINOMIAL_MAX_N + 1] = {
+    let mut table = [[0u32; BINOMIAL_MAX_N + 1]; BINOMIAL_MAX_N + 1];
+    let mut n = 0;
+    while n <= BINOMIAL_MAX_N {
+        let mut k = 0;
+        while k <= n {
+            table[n][k] = binomial_by_recurrence(n as u32, k as u32);
+            k += 1;
+        }
+        n += 1;
+    }
+    table
+};
+
+/// `C(n, k)` by the multiplicative recurrence
+/// `C(n, i + 1) = C(n, i)·(n − i) / (i + 1)`.
+const fn binomial_by_recurrence(n: u32, k: u32) -> u32 {
+    if k > n {
+        return 0;
+    }
     let k = if k > n - k { n - k } else { k };
     let mut num: u64 = 1;
     let mut i: u32 = 0;

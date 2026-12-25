@@ -6,6 +6,46 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- SV8: a frame whose mid/side bitmap flags exactly 16 of 32 used bands
+  was mis-parsed from the bitmap on, corrupting the rest of its audio
+  packet (wrong PCM or `UnexpectedEof`). That one cell of the
+  enumerative code carries a plain 30-bit index with no short
+  codewords, as the reference tools read and write it. `mpcenc
+  --insane` streams hit it about once per ten seconds of dense
+  material. The SV8 encoder wrote such frames in the same wrong form,
+  which the native decoder could not read; decoder and encoder now
+  share one rule. New fixture `tests/fixtures/sv8/ms-16-of-32-bands`
+  with `mpcdec` and FFmpeg oracles.
+
+### Performance
+
+- Decoding is about 18 × faster for SV7 and 13 × faster for SV8
+  (30 s stereo 44.1 kHz test signal, one Apple M-series core:
+  72 → about 1 280 × real time for SV7, 72 → about 900 × for SV8;
+  a real `mpcenc --standard` SV8 stream decodes at about 1 300 ×)
+  ([#6](https://github.com/OxideAV/oxideav-musepack/issues/6)):
+  - the synthesis filterbank no longer takes 2048 cosines per time
+    slot: the matrixing runs as a 32-point cosine transform, the `V`
+    FIFO is a ring instead of a per-slot copy, and the window sum reads
+    it in place. Output stays within 1e-9 of an s16 step of the
+    previous decoder and rounds to the same s16 PCM on every fixture
+    and on 30 s test streams; agreement with `mpcdec` is unchanged
+    (never more than 1 LSB);
+  - Huffman symbols of up to 8 bits are resolved from the first byte of
+    the bit window (SV7 `q1`–`q7`, all 21 SV8 tables), with the table
+    walk kept for longer codes;
+  - the bit reader refills eight bytes at a time;
+  - frames are synthesised straight into the output buffer, and a mono
+    SV8 stream no longer runs the filterbank for its unused second
+    channel.
+
+### Added
+
+- `cargo bench --bench decode_speed`: a timing harness that reports
+  × real time for SV7 and SV8 (see the README).
+
 ## [0.0.5](https://github.com/OxideAV/oxideav-musepack/compare/v0.0.4...v0.0.5) - 2026-12-13
 
 ### Other

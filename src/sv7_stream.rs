@@ -150,6 +150,19 @@ impl Sv7StreamDecoder {
     /// starvation, no-match VLC, out-of-range band-type / SCFI) and of
     /// the synthesis interleave.
     pub fn decode_frame(&mut self, reader: &mut Sv7BitReader<'_>) -> Result<Vec<f64>> {
+        let mut pcm = Vec::with_capacity(STEREO_FRAME_PCM_LEN);
+        self.decode_frame_into(reader, &mut pcm)?;
+        Ok(pcm)
+    }
+
+    /// [`Self::decode_frame`] appending the frame's
+    /// [`STEREO_FRAME_PCM_LEN`] samples to `pcm` instead of returning a
+    /// fresh vector. On error nothing is appended.
+    pub(crate) fn decode_frame_into(
+        &mut self,
+        reader: &mut Sv7BitReader<'_>,
+        pcm: &mut Vec<f64>,
+    ) -> Result<()> {
         // 1. Four-pass decode + absolute reconstruction.
         let mut frame = decode_sv7_stereo_frame(
             reader,
@@ -163,14 +176,11 @@ impl Sv7StreamDecoder {
         undo_ms_stereo_pinned(&mut frame.channels, &frame.ms_flags)?;
 
         // 3. §2.6 synthesis filterbank, interleaved, persistent overlap.
-        let pcm = synthesize_stereo_frame_interleaved(
-            &mut self.synthesis,
-            &frame.channels[0],
-            &frame.channels[1],
-        )?;
+        self.synthesis
+            .append_stereo_frame(&frame.channels[0], &frame.channels[1], pcm)?;
 
         self.frames_decoded += 1;
-        Ok(pcm)
+        Ok(())
     }
 
     /// Decode up to `max_frames` frame bodies from `reader`,
@@ -198,8 +208,8 @@ impl Sv7StreamDecoder {
             if reader.is_empty() {
                 break;
             }
-            match self.decode_frame(reader) {
-                Ok(frame_pcm) => pcm.extend_from_slice(&frame_pcm),
+            match self.decode_frame_into(reader, &mut pcm) {
+                Ok(()) => {}
                 // A frame that began but starved mid-decode at the very
                 // end of the stream is a clean stop, not a hard error:
                 // the continuous bit run ran out between frames.

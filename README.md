@@ -221,6 +221,21 @@ that routes `MP+` / `MPCK` buffers to the matching whole-stream
 decoder. Write → decode round-trips are proven across every §5.4
 band-type arm.
 
+## Decode speed
+
+`cargo bench --bench decode_speed` reports how many times faster than
+real time the decoders run on one core, for a 30-second stereo test
+signal encoded in memory, for every fixture, and for any `.mpc` paths
+given after `--`:
+
+```
+cargo bench --bench decode_speed -- /path/to/album/*.mpc
+```
+
+On an Apple M-series core a 44.1 kHz stereo stream decodes at roughly
+900 – 1 300 × real time, in the range of the native console decoder on
+the same machine.
+
 ## Format outline
 
 Musepack ships in two incompatible stream-format generations:
@@ -302,7 +317,12 @@ Musepack ships in two incompatible stream-format generations:
   five steps (shift / matrix `N_ik = cos[(16+i)(2k+1)π/64]` / build-`U` /
   window by the 512-tap `D_i` of Table 3-B.3 / sum) per time slot;
   `synthesize_frame_channel` drives it column-by-column over the matrix
-  for the 1152 PCM samples of one channel-frame. The 512 `D_i`
+  for the 1152 PCM samples of one channel-frame. The matrixing is
+  evaluated through a 32-point cosine transform (recursive
+  symmetric / antisymmetric halving) and the `V` FIFO is a ring of
+  sixteen blocks, so no cosine is taken and nothing is shifted per time
+  slot; the literal flow chart is kept as a test reference and the
+  production path stays within 1e-9 of an s16 step of it. The 512 `D_i`
   coefficients (`SYNTHESIS_WINDOW`) are transcribed verbatim from the ISO
   Annex B page renders, guarded by a full magnitude-symmetry test over
   all 255 mirror pairs. `MultiChannelSynthesis` owns one persistent

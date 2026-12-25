@@ -135,7 +135,7 @@ pub fn decode_sv7_file(bytes: &[u8]) -> Result<Sv7DecodedFile> {
         let lo = u32::from(reader.read_bits(SV7_FRAME_LENGTH_PREFIX_BITS - 16)?);
         let declared = (hi << (SV7_FRAME_LENGTH_PREFIX_BITS - 16)) | lo;
         let start = total_bits - reader.bits_remaining();
-        let frame_pcm = decoder.decode_frame(&mut reader)?;
+        decoder.decode_frame_into(&mut reader, &mut pcm)?;
         let consumed = (total_bits - reader.bits_remaining() - start) as u32;
         if consumed != declared {
             return Err(Error::FrameBitLengthMismatch {
@@ -144,7 +144,6 @@ pub fn decode_sv7_file(bytes: &[u8]) -> Result<Sv7DecodedFile> {
                 consumed,
             });
         }
-        pcm.extend_from_slice(&frame_pcm);
     }
     let frames_decoded = decoder.frames_decoded();
 

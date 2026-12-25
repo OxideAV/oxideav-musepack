@@ -14,6 +14,11 @@
 //!
 //! Each stream is decoded several times; the best wall-clock time is
 //! reported (the decoder is single-threaded, so that is one core).
+//!
+//! Cargo passes `--bench` when it runs this target as a benchmark. When
+//! the target is run any other way (for example by
+//! `cargo test --all-targets`) it only decodes a one-second signal once
+//! as a smoke test.
 
 use std::time::{Duration, Instant};
 
@@ -95,12 +100,14 @@ fn fixture_streams() -> Vec<(String, Vec<u8>)> {
 }
 
 fn main() {
+    let benchmarking = std::env::args().any(|a| a == "--bench");
     let paths: Vec<String> = std::env::args()
         .skip(1)
         .filter(|a| !a.starts_with("--"))
         .collect();
 
-    let seconds = 30;
+    let seconds = if benchmarking { 30 } else { 1 };
+    let rounds = if benchmarking { 5 } else { 1 };
     let pcm = test_signal(seconds);
     let sv7 = encode_sv7_from_pcm_f64(
         &pcm,
@@ -123,8 +130,11 @@ fn main() {
         kbps(sv8.bytes.len()),
     );
 
-    time_decode("SV7 test signal", &sv7.bytes, 5);
-    time_decode("SV8 test signal", &sv8.bytes, 5);
+    time_decode("SV7 test signal", &sv7.bytes, rounds);
+    time_decode("SV8 test signal", &sv8.bytes, rounds);
+    if !benchmarking {
+        return;
+    }
     for (label, bytes) in fixture_streams() {
         time_decode(&label, &bytes, 20);
     }

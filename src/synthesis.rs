@@ -33,6 +33,28 @@
 //! 5. **Calculate 32 samples** — `for j = 0 to 31: out_j =
 //!    sum_{i=0}^{15} W[j + 32·i]`.
 //!
+//! # How the steps are evaluated
+//!
+//! The figure's arithmetic is kept, not its data movement:
+//!
+//! - Step 2's 64 sums of 32 products are computed through a 32-point
+//!   cosine transform, split recursively into mirror-symmetric and
+//!   mirror-antisymmetric halves, plus the identities
+//!   `cos((64 ± m)·θ) = −cos(m·θ)` and `cos(32·θ) = 0` for
+//!   `θ = (2k+1)·π/64` that relate all 64 values of `V` to 32 transform
+//!   outputs. This is the same mathematics with different rounding: the
+//!   PCM deviates from the literal sums by less than 1e-9 of one s16
+//!   step, and rounds to the same s16 values on every stream tested.
+//! - Step 1 is a step of a ring index over sixteen 64-entry blocks
+//!   instead of a 960-entry copy.
+//! - Steps 3-5 read `V` directly (tap `i` of the window sum is the
+//!   first or second half of block `i`) in the figure's order of
+//!   additions.
+//!
+//! The figure as written — a cosine per product, an explicit `U` — is
+//! kept as a reference form that the tests compare against
+//! ([`set_direct_form_reference`]).
+//!
 //! # Frame driver
 //!
 //! A [`crate::frame_reconstruct::SubbandMatrix`] is laid out as
@@ -63,7 +85,7 @@ use crate::frame_reconstruct::SubbandMatrix;
 use crate::sv7_band_decode::SAMPLES_PER_BAND;
 use crate::sv7_band_header::SV7_SUBBAND_COUNT;
 use core::cell::Cell;
-use core::f64::consts::PI;
+use core::f64::consts::{FRAC_1_SQRT_2, PI};
 use std::sync::OnceLock;
 
 /// Number of subbands fed to the filter at each time slot (the 32
@@ -671,39 +693,124 @@ const V_BLOCK: usize = 64;
 /// Number of 64-entry blocks the `V` FIFO holds.
 const V_BLOCKS: usize = V_LEN / V_BLOCK;
 
-/// The matrixing coefficients `N_ik`, evaluated once per process with
-/// [`matrix_coefficient`] so every value is the exact `f64` the
-/// closed-form expression yields on this platform.
-struct MatrixingTable {
-    /// `by_subband[k][i] = N_ik`: one row of 64 `V` contributions per
-    /// subband, so the inner loop runs over consecutive memory.
-    by_subband: [[f64; V_BLOCK]; SUBBANDS],
+/// Twiddle factors of the 32-point cosine transform that replaces the
+/// 64 × 32 matrixing sums: for each halving stage of size `N`, the
+/// values `2·cos(π·(2k + 1) / (2N))`, `k = 0..N/2`.
+struct CosineTransformTwiddles {
+    size_32: [f64; 16],
+    size_16: [f64; 8],
+    size_8: [f64; 4],
+    size_4: [f64; 2],
 }
 
-impl MatrixingTable {
-    fn build() -> Self {
-        let mut by_subband = [[0.0_f64; V_BLOCK]; SUBBANDS];
-        for (k, row) in by_subband.iter_mut().enumerate() {
-            for (i, n) in row.iter_mut().enumerate() {
-                *n = matrix_coefficient(i, k);
-            }
+impl CosineTransformTwiddles {
+    fn stage<const HALF: usize>() -> [f64; HALF] {
+        let mut out = [0.0_f64; HALF];
+        for (k, w) in out.iter_mut().enumerate() {
+            *w = 2.0 * ((2 * k + 1) as f64 * PI / (4 * HALF) as f64).cos();
         }
-        Self { by_subband }
+        out
     }
 
     fn get() -> &'static Self {
-        static TABLE: OnceLock<MatrixingTable> = OnceLock::new();
-        TABLE.get_or_init(Self::build)
+        static TABLE: OnceLock<CosineTransformTwiddles> = OnceLock::new();
+        TABLE.get_or_init(|| Self {
+            size_32: Self::stage(),
+            size_16: Self::stage(),
+            size_8: Self::stage(),
+            size_4: Self::stage(),
+        })
+    }
+}
+
+/// The 2-point cosine transform `X[n] = Σ_k x[k]·cos(π·n·(2k + 1) / 4)`.
+#[inline(always)]
+fn cosine_transform_2(_: &CosineTransformTwiddles, x: &[f64; 2]) -> [f64; 2] {
+    [x[0] + x[1], (x[0] - x[1]) * FRAC_1_SQRT_2]
+}
+
+/// Define the `N`-point cosine transform
+/// `X[n] = Σ_{k<N} x[k]·cos(π·n·(2k + 1) / (2N))` from the `N/2`-point
+/// one, by splitting the input into its mirror-symmetric and
+/// mirror-antisymmetric halves:
+///
+/// - with `a[k] = x[k] + x[N−1−k]`, the even outputs are the half-size
+///   transform of `a`: `X[2m] = A[m]`;
+/// - with `d[k] = (x[k] − x[N−1−k])·2·cos(π·(2k + 1) / (2N))`, the
+///   product-to-sum identity `2·cos α·cos β = cos(α+β) + cos(α−β)`
+///   gives the half-size transform of `d` as
+///   `D[m] = X[2m+1] + X[2m−1]` (with `X[−1] = X[1]`), so
+///   `X[1] = D[0] / 2` and `X[2m+1] = D[m] − X[2m−1]`.
+macro_rules! cosine_transform_by_halving {
+    ($name:ident, $half_transform:ident, $n:literal, $twiddles:ident) => {
+        #[inline(always)]
+        fn $name(t: &CosineTransformTwiddles, x: &[f64; $n]) -> [f64; $n] {
+            let mut sums = [0.0_f64; $n / 2];
+            let mut differences = [0.0_f64; $n / 2];
+            for (k, &w) in t.$twiddles.iter().enumerate() {
+                sums[k] = x[k] + x[$n - 1 - k];
+                differences[k] = (x[k] - x[$n - 1 - k]) * w;
+            }
+            let even = $half_transform(t, &sums);
+            let paired = $half_transform(t, &differences);
+            let mut out = [0.0_f64; $n];
+            let mut odd = 0.5 * paired[0];
+            out[0] = even[0];
+            out[1] = odd;
+            for m in 1..$n / 2 {
+                odd = paired[m] - odd;
+                out[2 * m] = even[m];
+                out[2 * m + 1] = odd;
+            }
+            out
+        }
+    };
+}
+
+cosine_transform_by_halving!(cosine_transform_4, cosine_transform_2, 4, size_4);
+cosine_transform_by_halving!(cosine_transform_8, cosine_transform_4, 8, size_8);
+cosine_transform_by_halving!(cosine_transform_16, cosine_transform_8, 16, size_16);
+cosine_transform_by_halving!(cosine_transform_32, cosine_transform_16, 32, size_32);
+
+/// ISO Figure A.2 step 2 through a 32-point cosine transform.
+///
+/// With `θ_k = (2k + 1)·π / 64` the figure's sums are
+/// `V[i] = Σ_k S[k]·cos((16 + i)·θ_k)`. Let
+/// `C[n] = Σ_k S[k]·cos(n·θ_k)` for `n = 0..32` (the transform above).
+/// Because `32·θ_k` is an odd multiple of `π/2` and `64·θ_k` an odd
+/// multiple of `π`, `cos((64 − m)·θ_k) = cos((64 + m)·θ_k) = −cos(m·θ_k)`
+/// and `cos(32·θ_k) = 0`, so all 64 values follow from the 32:
+///
+/// - `V[i] = C[16 + i]` for `i = 0..=15`;
+/// - `V[16] = 0`;
+/// - `V[i] = −C[48 − i]` for `i = 17..=47`;
+/// - `V[i] = −C[i − 48]` for `i = 48..=63`.
+#[inline]
+fn matrix_by_cosine_transform(
+    twiddles: &CosineTransformTwiddles,
+    samples: &[f64; SUBBANDS],
+    v: &mut [f64; V_BLOCK],
+) {
+    let c = cosine_transform_32(twiddles, samples);
+    v[..16].copy_from_slice(&c[16..]);
+    v[16] = 0.0;
+    for (slot, &value) in v[17..48].iter_mut().zip(c[1..].iter().rev()) {
+        *slot = -value;
+    }
+    for (slot, &value) in v[48..].iter_mut().zip(c[..16].iter()) {
+        *slot = -value;
     }
 }
 
 /// How one time slot's matrixing (ISO Figure A.2 step 2) is evaluated.
-/// Every variant adds the 32 products of each `V` entry in ascending
-/// subband order, so both give the same PCM bit for bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Matrixing {
-    /// Coefficients read from the table evaluated once.
-    Tabulated,
+    /// A 32-point cosine transform plus the mirror identities
+    /// ([`matrix_by_cosine_transform`]): about 400 floating-point
+    /// operations instead of 2048 multiply-adds. Mathematically equal
+    /// to the figure's sums; the rounding differs in the last bits
+    /// (relative deviation around 1e-15 per `V` entry).
+    CosineTransform,
     /// The figure's flow chart as written: a cosine per product, the
     /// `U` vector built explicitly. Kept as the reference the faster
     /// form is tested against.
@@ -718,7 +825,7 @@ thread_local! {
 /// direct form of ISO Figure A.2 (a cosine per matrixing product).
 ///
 /// This exists so tests can decode a stream both ways and compare the
-/// PCM; it is roughly twenty times slower and has no other use.
+/// PCM; it is far slower and has no other use.
 #[doc(hidden)]
 pub fn set_direct_form_reference(enabled: bool) {
     DIRECT_FORM_REFERENCE.with(|c| c.set(enabled));
@@ -728,7 +835,7 @@ fn current_matrixing() -> Matrixing {
     if DIRECT_FORM_REFERENCE.with(Cell::get) {
         Matrixing::DirectForm
     } else {
-        Matrixing::Tabulated
+        Matrixing::CosineTransform
     }
 }
 
@@ -782,13 +889,14 @@ impl SynthesisFilter {
     /// consecutive PCM output samples, advancing the internal `V` FIFO.
     ///
     /// Implements ISO Figure A.2 steps 1-5 (shift, matrix, build U,
-    /// window, sum). The matrixing coefficients come from a table
-    /// evaluated once, and every sum keeps the figure's order of
-    /// additions, so the output equals the flow chart's bit for bit.
+    /// window, sum). The matrixing runs as a 32-point cosine transform
+    /// and the window sum keeps the figure's order of additions; the
+    /// output equals the flow chart's up to floating-point rounding
+    /// (deviation below 1e-9 of an s16 step on full-scale input).
     pub fn synthesize(&mut self, samples: &[f64; SUBBANDS]) -> [f64; SUBBANDS] {
-        let table = MatrixingTable::get();
+        let twiddles = CosineTransformTwiddles::get();
         let mut out = [0.0_f64; SUBBANDS];
-        self.run_slot(table, current_matrixing(), samples, &mut out);
+        self.run_slot(twiddles, current_matrixing(), samples, &mut out);
         out
     }
 
@@ -805,7 +913,7 @@ impl SynthesisFilter {
     #[inline]
     fn run_slot(
         &mut self,
-        table: &MatrixingTable,
+        twiddles: &CosineTransformTwiddles,
         matrixing: Matrixing,
         samples: &[f64; SUBBANDS],
         out: &mut [f64; SUBBANDS],
@@ -821,14 +929,8 @@ impl SynthesisFilter {
         // Step 2 — `for i = 0 to 63: V[i] = sum_{k} N_ik · S_k`, each
         // sum taken over ascending `k` starting from zero.
         match matrixing {
-            Matrixing::Tabulated => {
-                let mut acc = [0.0_f64; V_BLOCK];
-                for (row, &s) in table.by_subband.iter().zip(samples.iter()) {
-                    for (a, &n) in acc.iter_mut().zip(row.iter()) {
-                        *a += n * s;
-                    }
-                }
-                *fresh = acc;
+            Matrixing::CosineTransform => {
+                matrix_by_cosine_transform(twiddles, samples, fresh);
             }
             Matrixing::DirectForm => {
                 for (i, slot) in fresh.iter_mut().enumerate() {
@@ -917,39 +1019,16 @@ pub fn synthesize_frame_channel(
     filter: &mut SynthesisFilter,
     matrix: &SubbandMatrix,
 ) -> [f64; SAMPLES_PER_FRAME_PER_CHANNEL] {
-    let mut pcm = [0.0_f64; SAMPLES_PER_FRAME_PER_CHANNEL];
-    synthesize_frame_channel_into(filter, matrix, &mut pcm, 1);
-    pcm
-}
-
-/// [`synthesize_frame_channel`] writing sample `n` of the frame to
-/// `out[n * stride]`, so a channel can be synthesised straight into its
-/// place in an interleaved buffer. `out` must hold at least
-/// `(1152 - 1) * stride + 1` entries.
-fn synthesize_frame_channel_into(
-    filter: &mut SynthesisFilter,
-    matrix: &SubbandMatrix,
-    out: &mut [f64],
-    stride: usize,
-) {
     debug_assert_eq!(SV7_SUBBAND_COUNT, SUBBANDS);
     debug_assert_eq!(SAMPLES_PER_BAND, 36);
 
-    let table = MatrixingTable::get();
+    let twiddles = CosineTransformTwiddles::get();
     let matrixing = current_matrixing();
-    let mut s = [0.0_f64; SUBBANDS];
-    let mut slot_pcm = [0.0_f64; SUBBANDS];
-    for slot in 0..SAMPLES_PER_BAND {
-        // Gather the per-subband sample at this time slot.
-        for (sk, row) in s.iter_mut().zip(matrix.iter()) {
-            *sk = row[slot];
-        }
-        filter.run_slot(table, matrixing, &s, &mut slot_pcm);
-        let base = slot * SUBBANDS * stride;
-        for (j, &x) in slot_pcm.iter().enumerate() {
-            out[base + j * stride] = x;
-        }
+    let mut pcm = [0.0_f64; SAMPLES_PER_FRAME_PER_CHANNEL];
+    for (slot, out) in pcm.as_chunks_mut::<SUBBANDS>().0.iter_mut().enumerate() {
+        filter.run_slot(twiddles, matrixing, &matrix_column(matrix, slot), out);
     }
+    pcm
 }
 
 /// A persistent multi-channel synthesis state: one [`SynthesisFilter`]
@@ -1021,6 +1100,99 @@ impl MultiChannelSynthesis {
             .ok_or(crate::Error::ChannelCountInvalid(channel as u8))?;
         Ok(synthesize_frame_channel(filter, matrix))
     }
+
+    /// Synthesise one frame of `channel` and append its 1152 samples to
+    /// `pcm`.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::ChannelCountInvalid`] if `channel >= channels()`.
+    pub(crate) fn append_channel_frame(
+        &mut self,
+        channel: usize,
+        matrix: &SubbandMatrix,
+        pcm: &mut Vec<f64>,
+    ) -> crate::Result<()> {
+        let filter = self
+            .filters
+            .get_mut(channel)
+            .ok_or(crate::Error::ChannelCountInvalid(channel as u8))?;
+        let twiddles = CosineTransformTwiddles::get();
+        let matrixing = current_matrixing();
+        let mut slot_pcm = [0.0_f64; SUBBANDS];
+        pcm.reserve(SAMPLES_PER_FRAME_PER_CHANNEL);
+        for slot in 0..SAMPLES_PER_BAND {
+            filter.run_slot(
+                twiddles,
+                matrixing,
+                &matrix_column(matrix, slot),
+                &mut slot_pcm,
+            );
+            pcm.extend_from_slice(&slot_pcm);
+        }
+        Ok(())
+    }
+
+    /// Synthesise one stereo frame and append its `2 × 1152`
+    /// interleaved samples to `pcm`. The two channels advance slot by
+    /// slot through their own filters, so each output is the same as
+    /// synthesising the channels one after the other.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::ChannelCountInvalid`] if `channels() != 2`.
+    pub(crate) fn append_stereo_frame(
+        &mut self,
+        left: &SubbandMatrix,
+        right: &SubbandMatrix,
+        pcm: &mut Vec<f64>,
+    ) -> crate::Result<()> {
+        let [left_filter, right_filter] = self.filters.as_mut_slice() else {
+            return Err(crate::Error::ChannelCountInvalid(self.filters.len() as u8));
+        };
+        let twiddles = CosineTransformTwiddles::get();
+        let matrixing = current_matrixing();
+        let mut left_pcm = [0.0_f64; SUBBANDS];
+        let mut right_pcm = [0.0_f64; SUBBANDS];
+        let mut interleaved = [0.0_f64; 2 * SUBBANDS];
+        pcm.reserve(2 * SAMPLES_PER_FRAME_PER_CHANNEL);
+        for slot in 0..SAMPLES_PER_BAND {
+            left_filter.run_slot(
+                twiddles,
+                matrixing,
+                &matrix_column(left, slot),
+                &mut left_pcm,
+            );
+            right_filter.run_slot(
+                twiddles,
+                matrixing,
+                &matrix_column(right, slot),
+                &mut right_pcm,
+            );
+            for ((pair, &l), &r) in interleaved
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(left_pcm.iter())
+                .zip(right_pcm.iter())
+            {
+                *pair = [l, r];
+            }
+            pcm.extend_from_slice(&interleaved);
+        }
+        Ok(())
+    }
+}
+
+/// The 32 subband samples of time slot `slot`: column `slot` of the
+/// frame's subband matrix.
+#[inline]
+fn matrix_column(matrix: &SubbandMatrix, slot: usize) -> [f64; SUBBANDS] {
+    let mut s = [0.0_f64; SUBBANDS];
+    for (sk, row) in s.iter_mut().zip(matrix.iter()) {
+        *sk = row[slot];
+    }
+    s
 }
 
 /// Synthesise one **stereo** frame and interleave the two channels into
@@ -1039,12 +1211,8 @@ pub fn synthesize_stereo_frame_interleaved(
     left: &SubbandMatrix,
     right: &SubbandMatrix,
 ) -> crate::Result<Vec<f64>> {
-    if state.channels() != 2 {
-        return Err(crate::Error::ChannelCountInvalid(state.channels() as u8));
-    }
-    let mut out = vec![0.0_f64; 2 * SAMPLES_PER_FRAME_PER_CHANNEL];
-    synthesize_frame_channel_into(&mut state.filters[0], left, &mut out, 2);
-    synthesize_frame_channel_into(&mut state.filters[1], right, &mut out[1..], 2);
+    let mut out = Vec::with_capacity(2 * SAMPLES_PER_FRAME_PER_CHANNEL);
+    state.append_stereo_frame(left, right, &mut out)?;
     Ok(out)
 }
 
@@ -1147,36 +1315,77 @@ mod tests {
     }
 
     fn run_form(matrixing: Matrixing, slots: usize) -> Vec<u64> {
-        let table = MatrixingTable::get();
+        let twiddles = CosineTransformTwiddles::get();
         let mut f = SynthesisFilter::new();
         let mut bits = Vec::with_capacity(slots * SUBBANDS);
         let mut out = [0.0_f64; SUBBANDS];
         for t in 0..slots {
-            f.run_slot(table, matrixing, &slot_input(t), &mut out);
+            f.run_slot(twiddles, matrixing, &slot_input(t), &mut out);
             bits.extend(out.iter().map(|x| x.to_bits()));
         }
         bits
     }
 
+    /// The 32-point transform against its defining sum.
     #[test]
-    fn matrixing_table_holds_the_formula_values() {
-        let table = MatrixingTable::get();
-        for k in 0..SUBBANDS {
-            for i in 0..V_BLOCK {
-                assert_eq!(
-                    table.by_subband[k][i].to_bits(),
-                    matrix_coefficient(i, k).to_bits()
+    fn cosine_transform_32_matches_its_definition() {
+        let t = CosineTransformTwiddles::get();
+        for seed in 0..8 {
+            let x = slot_input(seed * 2);
+            let fast = cosine_transform_32(t, &x);
+            for (n, &got) in fast.iter().enumerate() {
+                let mut want = 0.0_f64;
+                let mut scale = 0.0_f64;
+                for (k, &xk) in x.iter().enumerate() {
+                    want += xk * ((n * (2 * k + 1)) as f64 * PI / 64.0).cos();
+                    scale += xk.abs();
+                }
+                assert!(
+                    (got - want).abs() <= 1e-12 * scale.max(1.0),
+                    "seed {seed} n {n}: {got} vs {want}"
                 );
             }
         }
     }
 
+    /// Unit impulses: every one of the 64 x 32 matrixing coefficients
+    /// is reproduced by the transform plus mirror identities.
     #[test]
-    fn tabulated_matrixing_is_bit_identical_to_direct_form() {
-        // 200 slots: the ring wraps a dozen times and every window tap
-        // sees real history.
+    fn cosine_transform_matrixing_reproduces_every_coefficient() {
+        let t = CosineTransformTwiddles::get();
+        for k in 0..SUBBANDS {
+            let mut s = [0.0_f64; SUBBANDS];
+            s[k] = 1.0;
+            let mut v = [f64::NAN; V_BLOCK];
+            matrix_by_cosine_transform(t, &s, &mut v);
+            for (i, &got) in v.iter().enumerate() {
+                let want = matrix_coefficient(i, k);
+                assert!((got - want).abs() <= 1e-13, "N[{i}][{k}]: {got} vs {want}");
+            }
+        }
+    }
+
+    /// 200 slots of dense input (the ring wraps a dozen times, every
+    /// window tap sees real history): the production form stays within
+    /// 1e-12 of the output peak of the direct form — for PCM at s16
+    /// full scale that is below 1e-7 of one step.
+    #[test]
+    fn cosine_transform_synthesis_tracks_the_direct_form() {
         let reference = run_form(Matrixing::DirectForm, 200);
-        assert_eq!(run_form(Matrixing::Tabulated, 200), reference);
+        let production = run_form(Matrixing::CosineTransform, 200);
+        assert_eq!(reference.len(), production.len());
+        let mut worst = 0.0_f64;
+        let mut peak = 0.0_f64;
+        for (&a, &b) in reference.iter().zip(production.iter()) {
+            let (a, b) = (f64::from_bits(a), f64::from_bits(b));
+            worst = worst.max((a - b).abs());
+            peak = peak.max(a.abs());
+        }
+        assert!(peak > 1.0e4, "test input should be loud, peak {peak}");
+        assert!(
+            worst <= 1e-12 * peak,
+            "worst deviation {worst} at peak {peak}"
+        );
     }
 
     #[test]
@@ -1193,11 +1402,11 @@ mod tests {
     fn ring_block_zero_is_the_newest_matrixing_output() {
         // The figure's V[0..64] after a slot is that slot's matrixing
         // output; after the next slot it is V[64..128].
-        let table = MatrixingTable::get();
+        let twiddles = CosineTransformTwiddles::get();
         let mut f = SynthesisFilter::new();
         let mut out = [0.0_f64; SUBBANDS];
         let s0 = slot_input(0);
-        f.run_slot(table, Matrixing::Tabulated, &s0, &mut out);
+        f.run_slot(twiddles, Matrixing::DirectForm, &s0, &mut out);
         let first = *f.block(0);
         for (i, &v) in first.iter().enumerate() {
             let mut acc = 0.0;
@@ -1206,7 +1415,7 @@ mod tests {
             }
             assert_eq!(v.to_bits(), acc.to_bits());
         }
-        f.run_slot(table, Matrixing::Tabulated, &slot_input(2), &mut out);
+        f.run_slot(twiddles, Matrixing::DirectForm, &slot_input(2), &mut out);
         assert_eq!(f.block(1), &first);
     }
 

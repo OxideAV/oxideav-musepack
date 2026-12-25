@@ -1,12 +1,14 @@
-//! The synthesis filterbank's tabulated matrixing must not change a
-//! single bit of the decoder's output.
+//! The synthesis filterbank's fast matrixing must not change the
+//! decoder's output.
 //!
 //! Every fixture stream (SV7 and SV8) is decoded twice: once with the
-//! production filterbank and once with the direct form of ISO/IEC
-//! 11172-3 Figure A.2, which evaluates a cosine for each of the 2048
-//! matrixing products of a time slot. The two `f64` PCM buffers must be
-//! equal bit for bit, and so must two longer streams built by the
-//! crate's own encoders.
+//! production filterbank, which matrixes through a 32-point cosine
+//! transform, and once with the direct form of ISO/IEC 11172-3
+//! Figure A.2, which evaluates a cosine for each of the 2048 matrixing
+//! products of a time slot. The two are the same mathematics with
+//! different rounding, so the gate is: the `f64` PCM agrees to within
+//! 1e-7 of one s16 step, and the rounded s16 PCM is identical. The same
+//! holds for three longer streams built by the crate's own encoders.
 
 use oxideav_musepack::mpc_decode::decode_mpc_stream;
 use oxideav_musepack::sv7_pcm_encode::{Sv7EncoderSettings, encode_sv7_from_pcm_f64};
@@ -33,38 +35,40 @@ fn fixture_streams() -> Vec<(String, Vec<u8>)> {
     out
 }
 
-fn decode_bits(bytes: &[u8], direct_form: bool) -> Vec<u64> {
+fn decode_pcm(bytes: &[u8], direct_form: bool) -> Vec<f64> {
     set_direct_form_reference(direct_form);
     let decoded = decode_mpc_stream(bytes);
     set_direct_form_reference(false);
-    decoded
-        .expect("stream decodes")
-        .pcm()
-        .iter()
-        .map(|x| x.to_bits())
-        .collect()
+    decoded.expect("stream decodes").pcm().to_vec()
 }
 
+/// Largest deviation from the direct form allowed, in s16 steps.
+const MAX_DEVIATION: f64 = 1e-7;
+
 fn assert_same(label: &str, bytes: &[u8]) {
-    let production = decode_bits(bytes, false);
-    let reference = decode_bits(bytes, true);
+    let production = decode_pcm(bytes, false);
+    let reference = decode_pcm(bytes, true);
     assert!(!production.is_empty(), "{label}: no PCM decoded");
     assert_eq!(
         production.len(),
         reference.len(),
         "{label}: PCM length differs"
     );
-    if let Some(at) = production.iter().zip(&reference).position(|(a, b)| a != b) {
-        panic!(
-            "{label}: sample {at} differs: {} vs direct form {}",
-            f64::from_bits(production[at]),
-            f64::from_bits(reference[at]),
+    for (at, (&a, &b)) in production.iter().zip(&reference).enumerate() {
+        assert!(
+            (a - b).abs() <= MAX_DEVIATION,
+            "{label}: sample {at}: {a} vs direct form {b}"
+        );
+        assert_eq!(
+            a.round(),
+            b.round(),
+            "{label}: sample {at} rounds differently: {a} vs direct form {b}"
         );
     }
 }
 
 #[test]
-fn every_fixture_decodes_bit_identically_to_the_direct_form() {
+fn every_fixture_decodes_like_the_direct_form() {
     let streams = fixture_streams();
     // 5 SV7 + 8 SV8 streams; a missing directory must not pass silently.
     assert_eq!(streams.len(), 13, "fixture corpus changed size");
@@ -92,7 +96,7 @@ fn busy_stereo_signal() -> Vec<f64> {
 }
 
 #[test]
-fn encoded_busy_streams_decode_bit_identically_to_the_direct_form() {
+fn encoded_busy_streams_decode_like_the_direct_form() {
     let pcm = busy_stereo_signal();
     let sv7 = encode_sv7_from_pcm_f64(&pcm, 2, 0, &Sv7EncoderSettings::default()).unwrap();
     assert_same("encoded SV7", &sv7.bytes);
