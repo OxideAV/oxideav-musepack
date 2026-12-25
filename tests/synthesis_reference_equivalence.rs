@@ -66,8 +66,8 @@ fn assert_same(label: &str, bytes: &[u8]) {
 #[test]
 fn every_fixture_decodes_bit_identically_to_the_direct_form() {
     let streams = fixture_streams();
-    // 5 SV7 + 7 SV8 streams; a missing directory must not pass silently.
-    assert_eq!(streams.len(), 12, "fixture corpus changed size");
+    // 5 SV7 + 8 SV8 streams; a missing directory must not pass silently.
+    assert_eq!(streams.len(), 13, "fixture corpus changed size");
     for (label, bytes) in &streams {
         assert_same(label, bytes);
     }

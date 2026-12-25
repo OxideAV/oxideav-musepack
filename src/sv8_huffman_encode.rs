@@ -20,7 +20,7 @@
 
 use crate::sv7_bitwriter::Sv7BitWriter;
 use crate::sv8_huffman::Sv8CanonicalTable;
-use crate::sv8_sample_decode::{binomial, enum_bitlen_lost};
+use crate::sv8_sample_decode::{binomial, enum_bitlen_lost, enum_code_shape};
 use crate::{Error, Result};
 
 /// Find the canonical codeword for symbol-map index `index` of `table`:
@@ -144,10 +144,12 @@ pub fn write_log_code(writer: &mut Sv7BitWriter, value: u32, max: u32) -> Result
 /// 1. **Combinadic rank.** Walk positions `m` from `n − 1` down to `0`;
 ///    each set bit at position `m` adds `C(m, remaining_k)` to the rank
 ///    and decrements `remaining_k`.
-/// 2. **Phased-binary index write.** With
-///    `(bitlen, lost) = enum_bitlen_lost(C(n, k))`: ranks below `lost`
-///    are `bitlen − 1`-bit codewords; the rest are `bitlen`-bit
-///    codewords carrying `rank + lost`. `C(n, k) ≤ 1` writes nothing.
+/// 2. **Phased-binary index write.** With `(bitlen, lost)` from the
+///    decoder's code-shape rule: ranks below `lost` are
+///    `bitlen − 1`-bit codewords; the rest are `bitlen`-bit codewords
+///    carrying `rank + lost`. `C(n, k) ≤ 1` writes nothing. The
+///    16-of-32 cell has no short codewords: its rank is always written
+///    as 30 plain bits, which is what the reference decoder reads.
 ///
 /// # Errors
 ///
@@ -169,8 +171,7 @@ pub fn write_enum_subset(writer: &mut Sv7BitWriter, mask: u32, k: u32, n: u32) -
             kk -= 1;
         }
     }
-    let total = binomial(n, k);
-    let (bitlen, lost) = enum_bitlen_lost(total);
+    let (bitlen, lost) = enum_code_shape(k, n);
     if bitlen == 0 {
         return Ok(()); // single-codeword space carries no bits
     }
@@ -423,6 +424,25 @@ mod tests {
                 let got = enum_decode_subset(&mut r, k, n).unwrap();
                 assert_eq!(got, mask, "n {n} k {k} mask {mask:#034b}");
             }
+        }
+    }
+
+    /// The 16-of-32 cell is written as 30 plain bits: the band masks of
+    /// two reference-encoder frames must produce exactly the index
+    /// bits those streams carry.
+    #[test]
+    fn enum_16_of_32_writes_the_reference_encoders_30_bit_index() {
+        for (index, mask) in [
+            (0x1691_5309_u32, 0xa060_9fb7_u32),
+            (0x23cc_20d8, 0xff24_01ec),
+        ] {
+            let mut w = Sv7BitWriter::new();
+            write_enum_subset(&mut w, mask, 16, 32).unwrap();
+            w.write_bits(0b11, 2);
+            let bytes = w.finish();
+            assert_eq!(bytes.len(), 4, "30 index bits + 2 marker bits");
+            let word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            assert_eq!(word, (index << 2) | 0b11);
         }
     }
 

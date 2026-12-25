@@ -319,3 +319,48 @@ fn two_packet_stream_chains_key_frames_at_packet_boundaries() {
     assert_eq!(out.frames_decoded, 77);
     assert_eq!(out.pcm.len(), 2 * 88200);
 }
+
+fn s16_file(name: &str, file: &str) -> Vec<i16> {
+    fixture_bytes("sv8", name, file)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .collect()
+}
+
+/// `ms-16-of-32-bands`: a reference-encoder `--insane` stream with a
+/// frame whose M/S bitmap flags exactly 16 of 32 used bands. That one
+/// enumerative cell carries a plain 30-bit index (no short codewords);
+/// reading it with the general phased-binary rule mis-parses the frame
+/// and everything after it in the audio packet. The stream must decode
+/// to the native decoder's PCM, and to the second oracle's, within
+/// 1 LSB on every sample.
+#[test]
+fn half_of_32_bands_mid_side_matches_both_oracles_within_one_lsb() {
+    let name = "ms-16-of-32-bands";
+    let out = decode(name);
+    assert_eq!(out.header.channels, 2);
+    assert_eq!(out.header.max_band, 31);
+    assert_eq!(out.header.sample_count, 17640);
+    assert_eq!(out.audio_packets, 1);
+    let ours = out.pcm_s16();
+    assert_eq!(ours.len(), 17640 * 2);
+
+    let native = s16_file(name, "expected-mpcdec.pcm");
+    assert_eq!(native.len(), ours.len(), "native oracle length");
+    for (i, (&a, &b)) in ours.iter().zip(native.iter()).enumerate() {
+        let d = (i32::from(a) - i32::from(b)).abs();
+        assert!(d <= 1, "sample {i}: {a} vs native oracle {b}");
+    }
+
+    // The second oracle emits the untrimmed run: our window starts
+    // 481 samples per channel into it.
+    let second = s16_file(name, "expected.pcm");
+    let offset = 481 * 2;
+    assert!(second.len() >= offset + ours.len());
+    for (i, (&a, &b)) in ours.iter().zip(second[offset..].iter()).enumerate() {
+        let d = (i32::from(a) - i32::from(b)).abs();
+        assert!(d <= 1, "sample {i}: {a} vs second oracle {b}");
+    }
+}

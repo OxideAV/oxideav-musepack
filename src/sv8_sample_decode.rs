@@ -242,6 +242,40 @@ pub(crate) const fn enum_bitlen_lost(total: u32) -> (u8, u32) {
     (bitlen, lost)
 }
 
+/// `(bitlen, lost)` of the §6.5 enumerative code that names a
+/// `k`-subset of `n` positions.
+///
+/// This is [`enum_bitlen_lost`]`(C(n, k))` for every cell but one. The
+/// largest cell the format can reach, `k = 16` of `n = 32` (a §6.2 M/S
+/// bitmap flagging exactly half of 32 used bands), has **no short
+/// codewords**: its index is a plain 30-bit field. `C(32, 16)` =
+/// 601 080 390 would otherwise leave 472 661 434 codewords one bit
+/// shorter.
+///
+/// The exception is not in the staged prose. It was established
+/// black-box: `mpcenc 1.30.1 --insane` streams containing such frames
+/// decode to the native decoder's PCM (within 1 LSB, and to the exact
+/// end of the audio packet) only when 30 bits are read and used
+/// unmodified; with the general rule the frame mis-parses from the M/S
+/// bitmap on. Every index observed in those frames is below
+/// `C(32, 16)`, and any such 30-bit value has a 29-bit prefix below the
+/// general rule's `lost`, so "plain 30 bits" is the whole rule for this
+/// cell. The fixture `tests/fixtures/sv8/ms-16-of-32-bands` pins it.
+pub(crate) const fn enum_code_shape(k: u32, n: u32) -> (u8, u32) {
+    if n == ENUM_PLAIN_CELL_N && k == ENUM_PLAIN_CELL_K {
+        return (ENUM_PLAIN_CELL_BITS, 0);
+    }
+    enum_bitlen_lost(binomial(n, k))
+}
+
+/// Position count of the one enumerative cell coded without short
+/// codewords (see [`enum_code_shape`]).
+const ENUM_PLAIN_CELL_N: u32 = 32;
+/// Subset size of that cell.
+const ENUM_PLAIN_CELL_K: u32 = 16;
+/// Its fixed index width in bits: `ceil(log2(C(32, 16)))`.
+const ENUM_PLAIN_CELL_BITS: u8 = 30;
+
 /// Fixed-width read wider than the bit reader's 16-bit single-read
 /// cap: assemble up to 31 bits from two [`Sv7BitReader::read_bits`]
 /// calls, high half first (the same §4 convention the 32-bit header
@@ -271,11 +305,12 @@ fn read_bits_wide(reader: &mut Sv7BitReader<'_>, n: u8) -> Result<u32> {
 ///
 /// 1. **Phased-binary index read.** The code space has
 ///    `total = C(n, k)` codewords; with
-///    `(bitlen, lost) = `[`enum_bitlen_lost`]`(total)`, read
+///    `(bitlen, lost) = `[`enum_code_shape`]`(k, n)`, read
 ///    `bitlen − 1` bits as `code`; if `code ≥ lost` the codeword is a
 ///    full one, so read one more bit and rebase
 ///    `code = (code << 1) − lost + bit`. The `lost` short codewords
-///    (`code < lost`) carry the low-ranked subsets.
+///    (`code < lost`) carry the low-ranked subsets. (The 16-of-32 cell
+///    has `lost = 0`: always 30 bits, used as read.)
 /// 2. **Combinadic peel.** Walk positions `m` from `n − 1` down to
 ///    `0`; at each, if the running `code ≥ C(m, k)` mark position `m`,
 ///    subtract `C(m, k)`, and decrement `k`. The result is exactly an
@@ -288,8 +323,7 @@ fn read_bits_wide(reader: &mut Sv7BitReader<'_>, n: u8) -> Result<u32> {
 /// ([`crate::sv8_band_header::decode_sv8_ms_flags`]) can reuse the same
 /// §6.5 enumerative coder the sparse arm uses.
 pub(crate) fn enum_decode_subset(reader: &mut Sv7BitReader<'_>, k: u32, n: u32) -> Result<u32> {
-    let total = binomial(n, k);
-    let (bitlen, lost) = enum_bitlen_lost(total);
+    let (bitlen, lost) = enum_code_shape(k, n);
     let mut code: u32 = if bitlen == 0 {
         0
     } else {
@@ -1809,6 +1843,43 @@ mod tests {
             decode_sv8_sparse_band(&mut reader, &mut out),
             Err(Error::UnexpectedEof),
         ));
+    }
+
+    #[test]
+    fn enum_code_shape_is_phased_binary_except_for_16_of_32() {
+        for n in 1..=32u32 {
+            for k in 0..=n {
+                let shape = enum_code_shape(k, n);
+                if (k, n) == (16, 32) {
+                    assert_eq!(shape, (30, 0));
+                } else {
+                    assert_eq!(shape, enum_bitlen_lost(binomial(n, k)), "C({n},{k})");
+                }
+            }
+        }
+        // The neighbouring cells keep their short codewords.
+        assert_eq!(enum_code_shape(15, 32), (30, (1 << 30) - 565_722_720));
+        assert_eq!(enum_code_shape(15, 31), (29, (1 << 29) - 300_540_195));
+    }
+
+    /// Two 16-of-32 indices observed in reference-encoder streams, with
+    /// the band masks that reproduce the native decoder's PCM. Each is
+    /// 30 bits read as-is; the bits after it must be left untouched.
+    #[test]
+    fn enum_16_of_32_reads_a_plain_30_bit_index() {
+        for (index, mask) in [
+            (0x1691_5309_u32, 0xa060_9fb7_u32),
+            (0x23cc_20d8, 0xff24_01ec),
+        ] {
+            assert_eq!(mask.count_ones(), 16);
+            // 30 index bits, then a marker pattern.
+            let word = (u64::from(index) << 34) | (0x2_AAAA_AAAA_u64);
+            let bytes = word.to_be_bytes();
+            let mut r = Sv7BitReader::new(&bytes);
+            assert_eq!(enum_decode_subset(&mut r, 16, 32).unwrap(), mask);
+            assert_eq!(r.bits_remaining(), 34);
+            assert_eq!(r.read_bits(2).unwrap(), 0b10);
+        }
     }
 
     #[test]
