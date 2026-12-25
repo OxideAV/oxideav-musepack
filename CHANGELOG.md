@@ -6,6 +6,16 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.0.6](https://github.com/OxideAV/oxideav-musepack/compare/v0.0.5...v0.0.6) - 2026-12-25
+
+### Other
+
+- Matrix through a 32-point cosine transform; synthesise into the output buffer
+- read the 16-of-32 enumerative index as 30 plain bits
+- Resolve short Huffman codewords from the peek's top byte
+- Evaluate the synthesis matrixing coefficients once
+- Add a decode-speed timing harness
+
 ### Fixed
 
 - SV8: a frame whose mid/side bitmap flags exactly 16 of 32 used bands
