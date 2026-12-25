@@ -1,0 +1,104 @@
+//! The synthesis filterbank's tabulated matrixing must not change a
+//! single bit of the decoder's output.
+//!
+//! Every fixture stream (SV7 and SV8) is decoded twice: once with the
+//! production filterbank and once with the direct form of ISO/IEC
+//! 11172-3 Figure A.2, which evaluates a cosine for each of the 2048
+//! matrixing products of a time slot. The two `f64` PCM buffers must be
+//! equal bit for bit, and so must two longer streams built by the
+//! crate's own encoders.
+
+use oxideav_musepack::mpc_decode::decode_mpc_stream;
+use oxideav_musepack::sv7_pcm_encode::{Sv7EncoderSettings, encode_sv7_from_pcm_f64};
+use oxideav_musepack::sv8_file_encode::{Sv8EncoderSettings, encode_sv8_from_pcm_f64};
+use oxideav_musepack::synthesis::set_direct_form_reference;
+
+fn fixture_streams() -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    for family in ["sv7", "sv8"] {
+        let dir = format!("{}/tests/fixtures/{family}", env!("CARGO_MANIFEST_DIR"));
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("read {dir}: {e}"))
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        for name in names {
+            let path = format!("{dir}/{name}/input.mpc");
+            let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+            out.push((format!("{family}/{name}"), bytes));
+        }
+    }
+    out
+}
+
+fn decode_bits(bytes: &[u8], direct_form: bool) -> Vec<u64> {
+    set_direct_form_reference(direct_form);
+    let decoded = decode_mpc_stream(bytes);
+    set_direct_form_reference(false);
+    decoded
+        .expect("stream decodes")
+        .pcm()
+        .iter()
+        .map(|x| x.to_bits())
+        .collect()
+}
+
+fn assert_same(label: &str, bytes: &[u8]) {
+    let production = decode_bits(bytes, false);
+    let reference = decode_bits(bytes, true);
+    assert!(!production.is_empty(), "{label}: no PCM decoded");
+    assert_eq!(
+        production.len(),
+        reference.len(),
+        "{label}: PCM length differs"
+    );
+    if let Some(at) = production.iter().zip(&reference).position(|(a, b)| a != b) {
+        panic!(
+            "{label}: sample {at} differs: {} vs direct form {}",
+            f64::from_bits(production[at]),
+            f64::from_bits(reference[at]),
+        );
+    }
+}
+
+#[test]
+fn every_fixture_decodes_bit_identically_to_the_direct_form() {
+    let streams = fixture_streams();
+    // 5 SV7 + 7 SV8 streams; a missing directory must not pass silently.
+    assert_eq!(streams.len(), 12, "fixture corpus changed size");
+    for (label, bytes) in &streams {
+        assert_same(label, bytes);
+    }
+}
+
+/// Three seconds of tones plus broadband noise, so all 32 subbands and
+/// every quantiser class carry data.
+fn busy_stereo_signal() -> Vec<f64> {
+    let n = 3 * 44_100;
+    let tau = core::f64::consts::TAU;
+    let mut lcg: u32 = 0x0BAD_5EED;
+    let mut pcm = Vec::with_capacity(n * 2);
+    for t in 0..n {
+        let x = t as f64 / 44_100.0;
+        lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let noise = f64::from((lcg >> 16) as i16);
+        let tones = 9000.0 * (tau * 330.0 * x).sin() + 4000.0 * (tau * 5200.0 * x).sin();
+        pcm.push(tones + 0.2 * noise);
+        pcm.push(0.7 * tones - 0.25 * noise);
+    }
+    pcm
+}
+
+#[test]
+fn encoded_busy_streams_decode_bit_identically_to_the_direct_form() {
+    let pcm = busy_stereo_signal();
+    let sv7 = encode_sv7_from_pcm_f64(&pcm, 2, 0, &Sv7EncoderSettings::default()).unwrap();
+    assert_same("encoded SV7", &sv7.bytes);
+    let sv8 = encode_sv8_from_pcm_f64(&pcm, 2, 0, &Sv8EncoderSettings::default()).unwrap();
+    assert_same("encoded SV8", &sv8.bytes);
+    let mono: Vec<f64> = pcm.iter().step_by(2).copied().collect();
+    let sv8_mono = encode_sv8_from_pcm_f64(&mono, 1, 0, &Sv8EncoderSettings::default()).unwrap();
+    assert_same("encoded SV8 mono", &sv8_mono.bytes);
+}

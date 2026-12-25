@@ -62,7 +62,9 @@ use crate::SAMPLES_PER_FRAME_PER_CHANNEL;
 use crate::frame_reconstruct::SubbandMatrix;
 use crate::sv7_band_decode::SAMPLES_PER_BAND;
 use crate::sv7_band_header::SV7_SUBBAND_COUNT;
+use core::cell::Cell;
 use core::f64::consts::PI;
+use std::sync::OnceLock;
 
 /// Number of subbands fed to the filter at each time slot (the 32
 /// polyphase subbands of the inherited Layer-II filterbank).
@@ -663,6 +665,73 @@ pub fn matrix_coefficient(i: usize, k: usize) -> f64 {
     (((16 + i) * (2 * k + 1)) as f64 * PI / 64.0).cos()
 }
 
+/// Number of `V` entries one time slot produces (ISO Figure A.2 step 2).
+const V_BLOCK: usize = 64;
+
+/// Number of 64-entry blocks the `V` FIFO holds.
+const V_BLOCKS: usize = V_LEN / V_BLOCK;
+
+/// The matrixing coefficients `N_ik`, evaluated once per process with
+/// [`matrix_coefficient`] so every value is the exact `f64` the
+/// closed-form expression yields on this platform.
+struct MatrixingTable {
+    /// `by_subband[k][i] = N_ik`: one row of 64 `V` contributions per
+    /// subband, so the inner loop runs over consecutive memory.
+    by_subband: [[f64; V_BLOCK]; SUBBANDS],
+}
+
+impl MatrixingTable {
+    fn build() -> Self {
+        let mut by_subband = [[0.0_f64; V_BLOCK]; SUBBANDS];
+        for (k, row) in by_subband.iter_mut().enumerate() {
+            for (i, n) in row.iter_mut().enumerate() {
+                *n = matrix_coefficient(i, k);
+            }
+        }
+        Self { by_subband }
+    }
+
+    fn get() -> &'static Self {
+        static TABLE: OnceLock<MatrixingTable> = OnceLock::new();
+        TABLE.get_or_init(Self::build)
+    }
+}
+
+/// How one time slot's matrixing (ISO Figure A.2 step 2) is evaluated.
+/// Every variant adds the 32 products of each `V` entry in ascending
+/// subband order, so both give the same PCM bit for bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Matrixing {
+    /// Coefficients read from the table evaluated once.
+    Tabulated,
+    /// The figure's flow chart as written: a cosine per product, the
+    /// `U` vector built explicitly. Kept as the reference the faster
+    /// form is tested against.
+    DirectForm,
+}
+
+thread_local! {
+    static DIRECT_FORM_REFERENCE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Make every synthesis call on the current thread use the unoptimised
+/// direct form of ISO Figure A.2 (a cosine per matrixing product).
+///
+/// This exists so tests can decode a stream both ways and compare the
+/// PCM; it is roughly twenty times slower and has no other use.
+#[doc(hidden)]
+pub fn set_direct_form_reference(enabled: bool) {
+    DIRECT_FORM_REFERENCE.with(|c| c.set(enabled));
+}
+
+fn current_matrixing() -> Matrixing {
+    if DIRECT_FORM_REFERENCE.with(Cell::get) {
+        Matrixing::DirectForm
+    } else {
+        Matrixing::Tabulated
+    }
+}
+
 /// The persistent 32-band polyphase synthesis subband filter.
 ///
 /// Holds the 1024-entry `V` FIFO, zero-initialised at startup
@@ -671,9 +740,14 @@ pub fn matrix_coefficient(i: usize, k: usize) -> f64 {
 /// inter-call overlap that the windowed sum needs.
 #[derive(Clone)]
 pub struct SynthesisFilter {
-    /// The `V` FIFO. `v[0..64]` is the most recent matrixing output;
-    /// older blocks shift up toward `v[1023]`.
+    /// The `V` FIFO, stored as a ring of sixteen 64-entry blocks.
+    /// The figure's `V[i]` lives at
+    /// `v[((newest + i / 64) % 16) * 64 + i % 64]`, so the figure's
+    /// "shift by 64" is a step of `newest` instead of a 960-entry copy.
     v: [f64; V_LEN],
+    /// Ring index (`0..16`) of the block holding the figure's
+    /// `V[0..64]`, the most recent matrixing output.
+    newest: usize,
 }
 
 impl Default for SynthesisFilter {
@@ -697,7 +771,10 @@ impl SynthesisFilter {
     /// during startup").
     #[must_use]
     pub fn new() -> Self {
-        Self { v: [0.0; V_LEN] }
+        Self {
+            v: [0.0; V_LEN],
+            newest: 0,
+        }
     }
 
     /// Run one time slot of the synthesis filter: consume the 32 subband
@@ -705,52 +782,113 @@ impl SynthesisFilter {
     /// consecutive PCM output samples, advancing the internal `V` FIFO.
     ///
     /// Implements ISO Figure A.2 steps 1-5 (shift, matrix, build U,
-    /// window, sum) exactly.
+    /// window, sum). The matrixing coefficients come from a table
+    /// evaluated once, and every sum keeps the figure's order of
+    /// additions, so the output equals the flow chart's bit for bit.
     pub fn synthesize(&mut self, samples: &[f64; SUBBANDS]) -> [f64; SUBBANDS] {
-        // Step 1 — shift the V FIFO up by 64 (oldest 64 entries drop off
-        // the top). `for i = 1023 down to 64: V[i] = V[i-64]`.
-        self.v.copy_within(0..V_LEN - 64, 64);
-
-        // Step 2 — matrixing into the freshly-vacated V[0..64].
-        // `for i = 0 to 63: V[i] = sum_{k} N_ik · S_k`.
-        for (i, slot) in self.v[0..64].iter_mut().enumerate() {
-            let mut acc = 0.0_f64;
-            for (k, &s) in samples.iter().enumerate() {
-                acc += matrix_coefficient(i, k) * s;
-            }
-            *slot = acc;
-        }
-
-        // Step 3 — build the 512-value vector U from the V FIFO.
-        // `for i=0..8, j=0..32: U[i*64+j]=V[i*128+j];
-        //  U[i*64+32+j]=V[i*128+96+j]`.
-        let mut u = [0.0_f64; WINDOW_LEN];
-        for i in 0..8 {
-            for j in 0..32 {
-                u[i * 64 + j] = self.v[i * 128 + j];
-                u[i * 64 + 32 + j] = self.v[i * 128 + 96 + j];
-            }
-        }
-
-        // Steps 4 & 5 — window by D, then sum 16 windowed taps per
-        // output sample. `W[i] = U[i] · D[i]`;
-        // `out_j = sum_{i=0}^{15} W[j + 32*i]`.
+        let table = MatrixingTable::get();
         let mut out = [0.0_f64; SUBBANDS];
-        for (j, o) in out.iter_mut().enumerate() {
-            let mut acc = 0.0_f64;
-            for i in 0..16 {
-                let idx = j + 32 * i;
-                acc += u[idx] * SYNTHESIS_WINDOW[idx];
-            }
-            *o = acc;
-        }
+        self.run_slot(table, current_matrixing(), samples, &mut out);
         out
+    }
+
+    /// The slice of the ring holding the figure's `V[64·b .. 64·b + 64]`.
+    #[inline]
+    fn block(&self, b: usize) -> &[f64; V_BLOCK] {
+        let start = ((self.newest + b) % V_BLOCKS) * V_BLOCK;
+        self.v[start..start + V_BLOCK]
+            .try_into()
+            .expect("a V block is 64 entries")
+    }
+
+    /// One time slot with an explicit matrixing form.
+    #[inline]
+    fn run_slot(
+        &mut self,
+        table: &MatrixingTable,
+        matrixing: Matrixing,
+        samples: &[f64; SUBBANDS],
+        out: &mut [f64; SUBBANDS],
+    ) {
+        // Step 1 — `for i = 1023 down to 64: V[i] = V[i-64]`: every
+        // block becomes one block older and the oldest is overwritten.
+        self.newest = (self.newest + V_BLOCKS - 1) % V_BLOCKS;
+        let start = self.newest * V_BLOCK;
+        let fresh: &mut [f64; V_BLOCK] = (&mut self.v[start..start + V_BLOCK])
+            .try_into()
+            .expect("a V block is 64 entries");
+
+        // Step 2 — `for i = 0 to 63: V[i] = sum_{k} N_ik · S_k`, each
+        // sum taken over ascending `k` starting from zero.
+        match matrixing {
+            Matrixing::Tabulated => {
+                let mut acc = [0.0_f64; V_BLOCK];
+                for (row, &s) in table.by_subband.iter().zip(samples.iter()) {
+                    for (a, &n) in acc.iter_mut().zip(row.iter()) {
+                        *a += n * s;
+                    }
+                }
+                *fresh = acc;
+            }
+            Matrixing::DirectForm => {
+                for (i, slot) in fresh.iter_mut().enumerate() {
+                    let mut acc = 0.0_f64;
+                    for (k, &s) in samples.iter().enumerate() {
+                        acc += matrix_coefficient(i, k) * s;
+                    }
+                    *slot = acc;
+                }
+            }
+        }
+
+        if matrixing == Matrixing::DirectForm {
+            // Step 3 — build the 512-value vector U from the V FIFO.
+            // `for i=0..8, j=0..32: U[i*64+j]=V[i*128+j];
+            //  U[i*64+32+j]=V[i*128+96+j]`.
+            let mut u = [0.0_f64; WINDOW_LEN];
+            for i in 0..8 {
+                let even = self.block(2 * i);
+                let odd = self.block(2 * i + 1);
+                for j in 0..32 {
+                    u[i * 64 + j] = even[j];
+                    u[i * 64 + 32 + j] = odd[32 + j];
+                }
+            }
+            // Steps 4 & 5 — window by D, then sum 16 windowed taps per
+            // output sample. `W[i] = U[i] · D[i]`;
+            // `out_j = sum_{i=0}^{15} W[j + 32*i]`.
+            for (j, o) in out.iter_mut().enumerate() {
+                let mut acc = 0.0_f64;
+                for i in 0..16 {
+                    let idx = j + 32 * i;
+                    acc += u[idx] * SYNTHESIS_WINDOW[idx];
+                }
+                *o = acc;
+            }
+            return;
+        }
+
+        // Steps 3-5 without the intermediate U: tap `i` of the figure
+        // (`U[32·i + j]`) is `V[128·(i/2) + j]` for even `i` and
+        // `V[128·(i/2) + 96 + j]` for odd `i` — the first or second
+        // half of V block `i`. Taps are added in ascending `i` for all
+        // 32 outputs at once, the same order of additions per output.
+        let mut acc = [0.0_f64; SUBBANDS];
+        for (i, window) in SYNTHESIS_WINDOW.chunks_exact(SUBBANDS).enumerate() {
+            let half = (i & 1) * SUBBANDS;
+            let taps = &self.block(i)[half..half + SUBBANDS];
+            for ((a, &v), &d) in acc.iter_mut().zip(taps.iter()).zip(window.iter()) {
+                *a += v * d;
+            }
+        }
+        *out = acc;
     }
 
     /// Reset the `V` FIFO to all-zero (the startup state), e.g. at a
     /// stream seek or before decoding a fresh independent channel.
     pub fn reset(&mut self) {
         self.v = [0.0; V_LEN];
+        self.newest = 0;
     }
 }
 
@@ -774,20 +912,39 @@ pub fn synthesize_frame_channel(
     filter: &mut SynthesisFilter,
     matrix: &SubbandMatrix,
 ) -> [f64; SAMPLES_PER_FRAME_PER_CHANNEL] {
+    let mut pcm = [0.0_f64; SAMPLES_PER_FRAME_PER_CHANNEL];
+    synthesize_frame_channel_into(filter, matrix, &mut pcm, 1);
+    pcm
+}
+
+/// [`synthesize_frame_channel`] writing sample `n` of the frame to
+/// `out[n * stride]`, so a channel can be synthesised straight into its
+/// place in an interleaved buffer. `out` must hold at least
+/// `(1152 - 1) * stride + 1` entries.
+fn synthesize_frame_channel_into(
+    filter: &mut SynthesisFilter,
+    matrix: &SubbandMatrix,
+    out: &mut [f64],
+    stride: usize,
+) {
     debug_assert_eq!(SV7_SUBBAND_COUNT, SUBBANDS);
     debug_assert_eq!(SAMPLES_PER_BAND, 36);
 
-    let mut pcm = [0.0_f64; SAMPLES_PER_FRAME_PER_CHANNEL];
+    let table = MatrixingTable::get();
+    let matrixing = current_matrixing();
+    let mut s = [0.0_f64; SUBBANDS];
+    let mut slot_pcm = [0.0_f64; SUBBANDS];
     for slot in 0..SAMPLES_PER_BAND {
         // Gather the per-subband sample at this time slot.
-        let mut s = [0.0_f64; SUBBANDS];
-        for (k, sk) in s.iter_mut().enumerate() {
-            *sk = matrix[k][slot];
+        for (sk, row) in s.iter_mut().zip(matrix.iter()) {
+            *sk = row[slot];
         }
-        let out = filter.synthesize(&s);
-        pcm[slot * SUBBANDS..slot * SUBBANDS + SUBBANDS].copy_from_slice(&out);
+        filter.run_slot(table, matrixing, &s, &mut slot_pcm);
+        let base = slot * SUBBANDS * stride;
+        for (j, &x) in slot_pcm.iter().enumerate() {
+            out[base + j * stride] = x;
+        }
     }
-    pcm
 }
 
 /// A persistent multi-channel synthesis state: one [`SynthesisFilter`]
@@ -880,13 +1037,9 @@ pub fn synthesize_stereo_frame_interleaved(
     if state.channels() != 2 {
         return Err(crate::Error::ChannelCountInvalid(state.channels() as u8));
     }
-    let l = state.synthesize_channel_frame(0, left)?;
-    let r = state.synthesize_channel_frame(1, right)?;
     let mut out = vec![0.0_f64; 2 * SAMPLES_PER_FRAME_PER_CHANNEL];
-    for (i, (&ls, &rs)) in l.iter().zip(r.iter()).enumerate() {
-        out[2 * i] = ls;
-        out[2 * i + 1] = rs;
-    }
+    synthesize_frame_channel_into(&mut state.filters[0], left, &mut out, 2);
+    synthesize_frame_channel_into(&mut state.filters[1], right, &mut out[1..], 2);
     Ok(out)
 }
 
@@ -967,6 +1120,89 @@ mod tests {
         assert!(matrix_coefficient(16, 0).abs() < 1e-12);
         // i=48, k=0: cos(64π/64) = cos(π) = -1.
         assert!((matrix_coefficient(48, 0) - (-1.0)).abs() < 1e-12);
+    }
+
+    /// Deterministic full-scale-ish subband input for slot `t`.
+    fn slot_input(t: usize) -> [f64; SUBBANDS] {
+        let mut s = [0.0_f64; SUBBANDS];
+        let mut state = (t as u32).wrapping_mul(2_654_435_761).wrapping_add(12_345);
+        for v in s.iter_mut() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *v = f64::from((state >> 8) as i16) * 1.37 + f64::from(state as u8) / 256.0;
+        }
+        // Some slots are sparse or silent, as real frames are.
+        if t % 7 == 3 {
+            s = [0.0; SUBBANDS];
+        } else if t % 5 == 1 {
+            for v in s.iter_mut().skip(3) {
+                *v = 0.0;
+            }
+        }
+        s
+    }
+
+    fn run_form(matrixing: Matrixing, slots: usize) -> Vec<u64> {
+        let table = MatrixingTable::get();
+        let mut f = SynthesisFilter::new();
+        let mut bits = Vec::with_capacity(slots * SUBBANDS);
+        let mut out = [0.0_f64; SUBBANDS];
+        for t in 0..slots {
+            f.run_slot(table, matrixing, &slot_input(t), &mut out);
+            bits.extend(out.iter().map(|x| x.to_bits()));
+        }
+        bits
+    }
+
+    #[test]
+    fn matrixing_table_holds_the_formula_values() {
+        let table = MatrixingTable::get();
+        for k in 0..SUBBANDS {
+            for i in 0..V_BLOCK {
+                assert_eq!(
+                    table.by_subband[k][i].to_bits(),
+                    matrix_coefficient(i, k).to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tabulated_matrixing_is_bit_identical_to_direct_form() {
+        // 200 slots: the ring wraps a dozen times and every window tap
+        // sees real history.
+        let reference = run_form(Matrixing::DirectForm, 200);
+        assert_eq!(run_form(Matrixing::Tabulated, 200), reference);
+    }
+
+    #[test]
+    fn direct_form_switch_selects_the_reference_on_this_thread_only() {
+        set_direct_form_reference(true);
+        assert_eq!(current_matrixing(), Matrixing::DirectForm);
+        let other = std::thread::spawn(current_matrixing).join().unwrap();
+        assert_ne!(other, Matrixing::DirectForm);
+        set_direct_form_reference(false);
+        assert_ne!(current_matrixing(), Matrixing::DirectForm);
+    }
+
+    #[test]
+    fn ring_block_zero_is_the_newest_matrixing_output() {
+        // The figure's V[0..64] after a slot is that slot's matrixing
+        // output; after the next slot it is V[64..128].
+        let table = MatrixingTable::get();
+        let mut f = SynthesisFilter::new();
+        let mut out = [0.0_f64; SUBBANDS];
+        let s0 = slot_input(0);
+        f.run_slot(table, Matrixing::Tabulated, &s0, &mut out);
+        let first = *f.block(0);
+        for (i, &v) in first.iter().enumerate() {
+            let mut acc = 0.0;
+            for (k, &s) in s0.iter().enumerate() {
+                acc += matrix_coefficient(i, k) * s;
+            }
+            assert_eq!(v.to_bits(), acc.to_bits());
+        }
+        f.run_slot(table, Matrixing::Tabulated, &slot_input(2), &mut out);
+        assert_eq!(f.block(1), &first);
     }
 
     #[test]
