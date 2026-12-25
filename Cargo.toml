@@ -15,3 +15,7 @@ categories = ["multimedia::encoding", "multimedia::audio"]
 
 [dependencies]
 oxideav-core = "0.1"
+
+[[bench]]
+name = "decode_speed"
+harness = false
