@@ -93,6 +93,128 @@ pub fn decode(reader: &mut Sv7BitReader<'_>, table: &[Sv7Entry]) -> Result<i8> {
     Err(Error::HuffmanNoMatch)
 }
 
+/// What a 16-bit peek's top byte alone says about the next codeword.
+///
+/// `length` is the codeword's bit length when every peek sharing that
+/// top byte selects the same table row and the row is at most 8 bits
+/// long; `0` means the top byte does not settle it and the full table
+/// walk must run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrefixEntry {
+    pub(crate) length: u8,
+    pub(crate) symbol: i8,
+}
+
+impl PrefixEntry {
+    pub(crate) const UNRESOLVED: Self = Self {
+        length: 0,
+        symbol: 0,
+    };
+}
+
+/// An SV7 decoder table paired with a 256-entry first-byte lookup that
+/// answers the common short codewords without walking the table.
+#[derive(Debug)]
+pub(crate) struct Sv7PrefixTable {
+    entries: &'static [Sv7Entry],
+    by_top_byte: [PrefixEntry; 256],
+}
+
+/// The row [`decode`] selects for `peek`: the first with
+/// `code <= peek`, or `entries.len()` when none matches.
+const fn sv7_selected_row(entries: &[Sv7Entry], peek: u16) -> usize {
+    let mut row = 0;
+    while row < entries.len() {
+        if entries[row].code <= peek {
+            return row;
+        }
+        row += 1;
+    }
+    entries.len()
+}
+
+impl Sv7PrefixTable {
+    /// Build the lookup for `entries`. A top byte `h` resolves when the
+    /// lowest peek `h·256` and the highest peek `h·256 + 255` select
+    /// the same row `r`: every row before `r` then has a code above
+    /// all peeks of the bucket and row `r` a code at or below all of
+    /// them, so the walk stops at `r` for the whole bucket.
+    pub(crate) const fn new(entries: &'static [Sv7Entry]) -> Self {
+        let mut by_top_byte = [PrefixEntry::UNRESOLVED; 256];
+        let mut h = 0;
+        while h < 256 {
+            let low = (h as u16) << 8;
+            let row = sv7_selected_row(entries, low);
+            if row < entries.len()
+                && row == sv7_selected_row(entries, low | 0xFF)
+                && entries[row].length >= 1
+                && entries[row].length <= 8
+            {
+                by_top_byte[h] = PrefixEntry {
+                    length: entries[row].length,
+                    symbol: entries[row].value,
+                };
+            }
+            h += 1;
+        }
+        Self {
+            entries,
+            by_top_byte,
+        }
+    }
+
+    /// Decode one symbol: same result, bit consumption and errors as
+    /// [`decode`] over the same rows.
+    #[inline]
+    pub(crate) fn decode(&self, reader: &mut Sv7BitReader<'_>) -> Result<i8> {
+        let peek = reader.peek16()?;
+        let hit = self.by_top_byte[usize::from(peek >> 8)];
+        if hit.length != 0 {
+            reader.consume_bits(hit.length)?;
+            return Ok(hit.symbol);
+        }
+        decode(reader, self.entries)
+    }
+
+    /// The table rows this lookup was built from.
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> &'static [Sv7Entry] {
+        self.entries
+    }
+}
+
+/// The `ctx` half of a staged `[2][N]` table (context 0 rows first).
+const fn context_half(table: &'static [Sv7Entry], ctx: usize) -> &'static [Sv7Entry] {
+    let (first, second) = table.split_at(table.len() / 2);
+    if ctx == 0 { first } else { second }
+}
+
+const fn context_pair(table: &'static [Sv7Entry]) -> [Sv7PrefixTable; 2] {
+    [
+        Sv7PrefixTable::new(context_half(table, 0)),
+        Sv7PrefixTable::new(context_half(table, 1)),
+    ]
+}
+
+/// First-byte lookups for the seven per-sample tables `q1..=q7`, each
+/// split by first-order context.
+static SV7_Q_PREFIX_TABLES: [[Sv7PrefixTable; 2]; 7] = [
+    context_pair(&SV7_Q1_TABLE),
+    context_pair(&SV7_Q2_TABLE),
+    context_pair(&SV7_Q3_TABLE),
+    context_pair(&SV7_Q4_TABLE),
+    context_pair(&SV7_Q5_TABLE),
+    context_pair(&SV7_Q6_TABLE),
+    context_pair(&SV7_Q7_TABLE),
+];
+
+/// The accelerated form of the `q<band_type>` table for context `ctx`
+/// (`band_type` in `1..=7`, `ctx` in `0..=1`); `None` outside that.
+pub(crate) fn sv7_q_prefix_table(band_type: i8, ctx: usize) -> Option<&'static Sv7PrefixTable> {
+    let q = usize::try_from(band_type).ok()?.checked_sub(1)?;
+    SV7_Q_PREFIX_TABLES.get(q)?.get(ctx)
+}
+
 /// MSB-first bit reader over an in-memory byte slice, sized to the
 /// SV7 mpc_huffman decoder's needs (16-bit peek window).
 ///
@@ -185,7 +307,32 @@ impl<'a> Sv7BitReader<'a> {
     /// Pull bytes from `bytes` into the high end of `window` until
     /// at least `n` bits are buffered. Returns
     /// [`Error::UnexpectedEof`] if the underlying slice runs out.
+    #[inline]
     fn fill_to(&mut self, n: u32) -> Result<()> {
+        if self.window_bits >= n {
+            return Ok(());
+        }
+        // Fast refill: with eight source bytes still ahead, top the
+        // window up with every whole byte that fits in one step.
+        if let Some(chunk) = self.bytes.get(self.next_byte..self.next_byte + 8) {
+            let ahead = u64::from_be_bytes(chunk.try_into().expect("an 8-byte slice"));
+            let whole_bytes = (64 - self.window_bits) / 8;
+            let new_bits = self.window_bits + whole_bytes * 8;
+            // `window_bits < n <= 32`, so `whole_bytes >= 4` and the
+            // shifts below are in range; bits past `new_bits` are
+            // cleared so the window stays zero beyond its fill level.
+            let keep = u64::MAX << (64 - new_bits);
+            self.window |= (ahead >> self.window_bits) & keep;
+            self.next_byte += whole_bytes as usize;
+            self.window_bits = new_bits;
+            return Ok(());
+        }
+        self.fill_to_bytewise(n)
+    }
+
+    /// Byte-at-a-time refill for the last seven bytes of the input.
+    #[cold]
+    fn fill_to_bytewise(&mut self, n: u32) -> Result<()> {
         while self.window_bits < n {
             if self.next_byte >= self.bytes.len() {
                 return Err(Error::UnexpectedEof);
@@ -250,6 +397,122 @@ mod tests {
         let mut r = Sv7BitReader::new(&[0xAA]);
         // peek16 needs 16 bits, only 8 are available.
         assert!(matches!(r.peek16(), Err(Error::UnexpectedEof)));
+    }
+
+    // ─── First-byte lookup ──────────────────────────────────
+
+    /// Walk-decode and lookup-decode every possible 16-bit peek (with
+    /// 16 further bits behind it) and require the same symbol, the
+    /// same bit consumption and the same error.
+    #[test]
+    fn prefix_lookup_matches_table_walk_for_every_peek() {
+        for band_type in 1..=7_i8 {
+            for ctx in 0..2 {
+                let fast = sv7_q_prefix_table(band_type, ctx).unwrap();
+                let rows = match band_type {
+                    1 => sv7_q1_ctx(ctx),
+                    2 => sv7_q2_ctx(ctx),
+                    3 => sv7_q3_ctx(ctx),
+                    4 => sv7_q4_ctx(ctx),
+                    5 => sv7_q5_ctx(ctx),
+                    6 => sv7_q6_ctx(ctx),
+                    _ => sv7_q7_ctx(ctx),
+                };
+                assert!(
+                    core::ptr::eq(fast.entries(), rows),
+                    "q{band_type} ctx {ctx}"
+                );
+                let mut resolved = 0;
+                for peek in 0..=u16::MAX {
+                    let [a, b] = peek.to_be_bytes();
+                    let bytes = [a, b, 0x5A, 0xC3];
+                    let mut walk_reader = Sv7BitReader::new(&bytes);
+                    let mut fast_reader = Sv7BitReader::new(&bytes);
+                    let walked = decode(&mut walk_reader, rows);
+                    let looked = fast.decode(&mut fast_reader);
+                    match (&walked, &looked) {
+                        (Ok(x), Ok(y)) => {
+                            assert_eq!(x, y, "q{band_type} ctx {ctx} peek {peek:#06x}")
+                        }
+                        (Err(Error::HuffmanNoMatch), Err(Error::HuffmanNoMatch)) => {}
+                        other => panic!("q{band_type} ctx {ctx} peek {peek:#06x}: {other:?}"),
+                    }
+                    assert_eq!(
+                        walk_reader.bits_remaining(),
+                        fast_reader.bits_remaining(),
+                        "q{band_type} ctx {ctx} peek {peek:#06x}"
+                    );
+                    if fast.by_top_byte[usize::from(a)].length != 0 {
+                        resolved += 1;
+                    }
+                }
+                // The lookup must actually cover most of the code space.
+                assert!(
+                    resolved > 40_000,
+                    "q{band_type} ctx {ctx}: {resolved} peeks resolved"
+                );
+            }
+        }
+        assert!(sv7_q_prefix_table(0, 0).is_none());
+        assert!(sv7_q_prefix_table(8, 0).is_none());
+        assert!(sv7_q_prefix_table(-1, 0).is_none());
+        assert!(sv7_q_prefix_table(3, 2).is_none());
+    }
+
+    #[test]
+    fn prefix_lookup_reports_end_of_input_like_the_walk() {
+        let fast = sv7_q_prefix_table(3, 0).unwrap();
+        let mut r = Sv7BitReader::new(&[0xFF]);
+        assert!(matches!(fast.decode(&mut r), Err(Error::UnexpectedEof)));
+        assert_eq!(r.bits_remaining(), 8);
+    }
+
+    /// The eight-byte refill and the byte-wise refill must hand out the
+    /// same bit sequence for every read width, up to the last bit.
+    #[test]
+    fn bit_reader_fast_refill_matches_bit_by_bit_reading() {
+        let mut bytes = [0u8; 61];
+        let mut state: u32 = 0xC0FF_EE11;
+        for b in bytes.iter_mut() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *b = (state >> 24) as u8;
+        }
+        let bit_at = |i: usize| u16::from((bytes[i / 8] >> (7 - i % 8)) & 1);
+        for width in 1..=16_u8 {
+            let mut r = Sv7BitReader::new(&bytes);
+            let mut pos = 0;
+            let total = bytes.len() * 8;
+            // Interleave reads of `width` with single-bit consumes so
+            // refills happen at every window fill level.
+            while pos + usize::from(width) <= total {
+                let mut expect = 0u16;
+                for i in 0..usize::from(width) {
+                    expect = (expect << 1) | bit_at(pos + i);
+                }
+                assert_eq!(
+                    r.read_bits(width).unwrap(),
+                    expect,
+                    "width {width} at bit {pos}"
+                );
+                pos += usize::from(width);
+                assert_eq!(r.bits_remaining(), (total - pos) as u64);
+                if pos < total {
+                    r.consume_bits(1).unwrap();
+                    pos += 1;
+                }
+                if total - pos >= 16 {
+                    let mut expect = 0u16;
+                    for i in 0..16 {
+                        expect = (expect << 1) | bit_at(pos + i);
+                    }
+                    assert_eq!(r.peek16().unwrap(), expect);
+                }
+            }
+            // Whatever is left is shorter than a 16-bit peek.
+            if total - pos < 16 {
+                assert!(matches!(r.peek16(), Err(Error::UnexpectedEof)));
+            }
+        }
     }
 
     // ─── Table shape (entry count + last entry) ─────────────

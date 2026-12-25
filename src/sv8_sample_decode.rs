@@ -147,7 +147,7 @@
 use crate::huffman::Sv7BitReader;
 use crate::requant::RES_BITS;
 use crate::sv7_band_decode::SAMPLES_PER_BAND;
-use crate::sv8_huffman::{Sv8TableRole, table_for_role};
+use crate::sv8_huffman::{Sv8TableRole, prefix_table_for_role};
 use crate::{Error, Result};
 
 /// Number of grouped codewords per band for §3.4 case 2
@@ -408,7 +408,7 @@ pub fn decode_sv8_sparse_band(
     reader: &mut Sv7BitReader<'_>,
     out: &mut [i8; SAMPLES_PER_BAND],
 ) -> Result<()> {
-    let table = table_for_role(Sv8TableRole::Q1, 0).ok_or(Error::UnsupportedBandType(1))?;
+    let table = prefix_table_for_role(Sv8TableRole::Q1, 0).ok_or(Error::UnsupportedBandType(1))?;
     for half in out.as_chunks_mut::<SPARSE_GROUP_SIZE>().0 {
         let cnt = table.decode(reader)?;
         if !(0..=SPARSE_GROUP_SIZE as i8).contains(&cnt) {
@@ -488,7 +488,8 @@ pub fn decode_sv8_grouped3_band(
     ctx: u8,
     out: &mut [i8; SAMPLES_PER_BAND],
 ) -> Result<()> {
-    let table = table_for_role(Sv8TableRole::Q2, ctx).ok_or(Error::UnsupportedBandType(2))?;
+    let table =
+        prefix_table_for_role(Sv8TableRole::Q2, ctx).ok_or(Error::UnsupportedBandType(2))?;
     for group in out.as_chunks_mut::<3>().0 {
         let symbol = table.decode(reader)?;
         group.copy_from_slice(&unpack_grouped3_symbol(symbol)?);
@@ -519,7 +520,7 @@ pub fn decode_sv8_grouped3_band_grounded(
 ) -> Result<()> {
     let mut ctx = crate::sv8_context::Sv8Context::new(2).ok_or(Error::UnsupportedBandType(2))?;
     for group in out.as_chunks_mut::<3>().0 {
-        let table = table_for_role(Sv8TableRole::Q2, ctx.table_ctx())
+        let table = prefix_table_for_role(Sv8TableRole::Q2, ctx.table_ctx())
             .ok_or(Error::UnsupportedBandType(2))?;
         let symbol = table.decode(reader)?;
         group.copy_from_slice(&unpack_grouped3_symbol(symbol)?);
@@ -546,7 +547,7 @@ pub fn decode_sv8_grouped2_band(
         4 => Sv8TableRole::Q4,
         _ => return Err(Error::UnsupportedBandType(band_type)),
     };
-    let table = table_for_role(role, 0).ok_or(Error::UnsupportedBandType(band_type))?;
+    let table = prefix_table_for_role(role, 0).ok_or(Error::UnsupportedBandType(band_type))?;
     for group in out.as_chunks_mut::<2>().0 {
         let symbol = table.decode(reader)?;
         group.copy_from_slice(&unpack_grouped2_symbol(symbol, band_type)?);
@@ -588,7 +589,8 @@ where
     };
     let mut ctx = initial_ctx;
     for slot in out.iter_mut() {
-        let table = table_for_role(role, ctx).ok_or(Error::UnsupportedBandType(band_type))?;
+        let table =
+            prefix_table_for_role(role, ctx).ok_or(Error::UnsupportedBandType(band_type))?;
         *slot = table.decode(reader)?;
         ctx = ctx_for_prev(*slot);
     }
@@ -625,8 +627,8 @@ pub fn decode_sv8_context_band_grounded(
     let mut ctx = crate::sv8_context::Sv8Context::new(band_type)
         .ok_or(Error::UnsupportedBandType(band_type))?;
     for slot in out.iter_mut() {
-        let table =
-            table_for_role(role, ctx.table_ctx()).ok_or(Error::UnsupportedBandType(band_type))?;
+        let table = prefix_table_for_role(role, ctx.table_ctx())
+            .ok_or(Error::UnsupportedBandType(band_type))?;
         *slot = table.decode(reader)?;
         ctx.update_sample(*slot);
     }
@@ -674,8 +676,8 @@ pub fn decode_sv8_escape_band(
     out: &mut [i32; SAMPLES_PER_BAND],
 ) -> Result<()> {
     let raw_bits = escape_raw_bits(band_type).ok_or(Error::UnsupportedBandType(band_type))?;
-    let table =
-        table_for_role(Sv8TableRole::Q9up, 0).ok_or(Error::UnsupportedBandType(band_type))?;
+    let table = prefix_table_for_role(Sv8TableRole::Q9up, 0)
+        .ok_or(Error::UnsupportedBandType(band_type))?;
     let d = i32::from(crate::requant::QUANTIZER_OFFSET_D[(band_type + 1) as usize]);
     for slot in out.iter_mut() {
         // §6.4.3: the symbol is the *unsigned* 0..=255 high part (the
@@ -694,6 +696,7 @@ pub fn decode_sv8_escape_band(
 mod tests {
     use super::*;
     use crate::requant::QUANTIZER_OFFSET_D;
+    use crate::sv8_huffman::table_for_role;
     use crate::sv8_huffman::{
         SV8_Q2_1_TABLE, SV8_Q2_2_TABLE, SV8_Q3_TABLE, SV8_Q4_TABLE, SV8_Q5_1_TABLE, SV8_Q5_2_TABLE,
         SV8_Q6_1_TABLE, SV8_Q6_2_TABLE, SV8_Q7_1_TABLE, SV8_Q7_2_TABLE, SV8_Q8_1_TABLE,

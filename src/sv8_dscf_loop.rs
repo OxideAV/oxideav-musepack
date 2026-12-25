@@ -98,7 +98,7 @@
 //! `crates/oxideav-musepack/src/`.
 
 use crate::huffman::Sv7BitReader;
-use crate::sv8_huffman::{Sv8TableRole, table_for_role};
+use crate::sv8_huffman::{Sv8TableRole, prefix_table_for_role};
 use crate::{Error, Result};
 
 /// Typed wrapper around the raw `i8` value produced by a single
@@ -184,7 +184,7 @@ where
     for &count in deltas_per_band {
         let mut band: Vec<RawDscfVlc> = Vec::with_capacity(count as usize);
         for _ in 0..count {
-            let table = table_for_role(Sv8TableRole::Dscf, ctx)
+            let table = prefix_table_for_role(Sv8TableRole::Dscf, ctx)
                 .ok_or(Error::UnsupportedBandType(CONTEXT_FAULT_SENTINEL))?;
             let raw = RawDscfVlc::from_raw(table.decode(reader)?);
             band.push(raw);
@@ -240,7 +240,8 @@ const fn dscf_fold(prev: i32, delta: i32) -> i32 {
 /// §6.3: "decode a delta via `sv8-canonical-dscf-2` — value 64 is an
 /// escape that adds a further raw 6 bits".
 fn read_dscf0_delta(reader: &mut Sv7BitReader<'_>) -> Result<i32> {
-    let table = table_for_role(Sv8TableRole::Dscf, 1).ok_or(Error::UnsupportedBandType(i8::MIN))?;
+    let table =
+        prefix_table_for_role(Sv8TableRole::Dscf, 1).ok_or(Error::UnsupportedBandType(i8::MIN))?;
     let symbol = table.decode(reader)?;
     let mut delta = symbol as i32;
     if symbol == DSCF2_ESCAPE_SYMBOL {
@@ -257,7 +258,8 @@ fn read_dscf0_delta(reader: &mut Sv7BitReader<'_>) -> Result<i32> {
 /// §6.3: "decoded via `sv8-canonical-dscf-1` (value 31 is an escape that
 /// switches to `64 + raw 6 bits`)".
 fn read_dscf_later_delta(reader: &mut Sv7BitReader<'_>) -> Result<i32> {
-    let table = table_for_role(Sv8TableRole::Dscf, 0).ok_or(Error::UnsupportedBandType(i8::MIN))?;
+    let table =
+        prefix_table_for_role(Sv8TableRole::Dscf, 0).ok_or(Error::UnsupportedBandType(i8::MIN))?;
     let symbol = table.decode(reader)?;
     if symbol == DSCF1_ESCAPE_SYMBOL {
         Ok(64 + reader.read_bits(DSCF_ESCAPE_RAW_BITS)? as i32)

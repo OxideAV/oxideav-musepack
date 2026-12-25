@@ -96,10 +96,7 @@
 //! flip.
 
 use crate::cns::CnsPrng;
-use crate::huffman::{
-    Sv7BitReader, decode as huffman_decode, sv7_q1_ctx, sv7_q2_ctx, sv7_q3_ctx, sv7_q4_ctx,
-    sv7_q5_ctx, sv7_q6_ctx, sv7_q7_ctx,
-};
+use crate::huffman::{Sv7BitReader, sv7_q_prefix_table};
 use crate::requant::band_type_to_res_bits;
 use crate::{Error, Result};
 
@@ -249,9 +246,9 @@ pub fn decode_grouped3_band(
     if ctx > 1 {
         return Err(Error::UnsupportedBandType(1));
     }
-    let table = sv7_q1_ctx(ctx);
+    let table = sv7_q_prefix_table(1, ctx).ok_or(Error::UnsupportedBandType(1))?;
     for group in out.as_chunks_mut::<3>().0 {
-        let value = huffman_decode(reader, table)?;
+        let value = table.decode(reader)?;
         group.copy_from_slice(&unpack_grouped3_value(value)?);
     }
     Ok(())
@@ -272,9 +269,9 @@ pub fn decode_grouped2_band(
     if ctx > 1 {
         return Err(Error::UnsupportedBandType(2));
     }
-    let table = sv7_q2_ctx(ctx);
+    let table = sv7_q_prefix_table(2, ctx).ok_or(Error::UnsupportedBandType(2))?;
     for group in out.as_chunks_mut::<2>().0 {
-        let value = huffman_decode(reader, table)?;
+        let value = table.decode(reader)?;
         group.copy_from_slice(&unpack_grouped2_value(value)?);
     }
     Ok(())
@@ -298,16 +295,12 @@ pub fn decode_huffman_band(
     if ctx > 1 {
         return Err(Error::UnsupportedBandType(band_type));
     }
-    let table: &'static [crate::huffman::Sv7Entry] = match band_type {
-        3 => sv7_q3_ctx(ctx),
-        4 => sv7_q4_ctx(ctx),
-        5 => sv7_q5_ctx(ctx),
-        6 => sv7_q6_ctx(ctx),
-        7 => sv7_q7_ctx(ctx),
-        _ => return Err(Error::UnsupportedBandType(band_type)),
-    };
+    if !(3..=7).contains(&band_type) {
+        return Err(Error::UnsupportedBandType(band_type));
+    }
+    let table = sv7_q_prefix_table(band_type, ctx).ok_or(Error::UnsupportedBandType(band_type))?;
     for slot in out.iter_mut() {
-        *slot = huffman_decode(reader, table)?;
+        *slot = table.decode(reader)?;
     }
     Ok(())
 }
@@ -429,6 +422,7 @@ pub fn decode_sv7_band(
 mod tests {
     use super::*;
     use crate::huffman::SV7_Q3_TABLE;
+    use crate::huffman::{sv7_q1_ctx, sv7_q2_ctx, sv7_q7_ctx};
 
     // ─── band_type_case classifier ─────────────────────────
 

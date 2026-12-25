@@ -874,7 +874,12 @@ impl SynthesisFilter {
         // half of V block `i`. Taps are added in ascending `i` for all
         // 32 outputs at once, the same order of additions per output.
         let mut acc = [0.0_f64; SUBBANDS];
-        for (i, window) in SYNTHESIS_WINDOW.chunks_exact(SUBBANDS).enumerate() {
+        for (i, window) in SYNTHESIS_WINDOW
+            .as_chunks::<SUBBANDS>()
+            .0
+            .iter()
+            .enumerate()
+        {
             let half = (i & 1) * SUBBANDS;
             let taps = &self.block(i)[half..half + SUBBANDS];
             for ((a, &v), &d) in acc.iter_mut().zip(taps.iter()).zip(window.iter()) {

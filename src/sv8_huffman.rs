@@ -96,7 +96,7 @@
 //! above and the existing SV7 sibling
 //! modules under `crates/oxideav-musepack/src/`.
 
-use crate::huffman::Sv7BitReader;
+use crate::huffman::{PrefixEntry, Sv7BitReader};
 use crate::{Error, Result};
 
 /// One row of an SV8 canonical Huffman **length table**.
@@ -290,6 +290,131 @@ pub fn table_for_role(role: Sv8TableRole, ctx: u8) -> Option<&'static Sv8Canonic
         (Q8, 1) => &SV8_Q8_2_TABLE,
         _ => return None,
     })
+}
+
+/// A canonical table paired with a 256-entry first-byte lookup that
+/// answers codewords of up to 8 bits without walking the length rows.
+#[derive(Debug)]
+pub(crate) struct Sv8PrefixTable {
+    table: &'static Sv8CanonicalTable,
+    by_top_byte: [PrefixEntry; 256],
+}
+
+/// The length row [`Sv8CanonicalTable::decode_symbol_index`] selects
+/// for `peek`: the first non-sentinel row with `code <= peek`, or
+/// `rows.len()` when none matches.
+const fn selected_row(rows: &[Sv8CanonicalEntry], peek: u16) -> usize {
+    let mut row = 0;
+    while row < rows.len() {
+        if rows[row].length != 0 && rows[row].code <= peek {
+            return row;
+        }
+        row += 1;
+    }
+    rows.len()
+}
+
+impl Sv8PrefixTable {
+    /// Build the lookup for `table`. A top byte `h` resolves when the
+    /// lowest peek `h·256` and the highest peek `h·256 + 255` select
+    /// the same row and that row is at most 8 bits long: the walk then
+    /// stops at that row for every peek of the bucket, and the bin
+    /// `peek >> (16 - length)` (hence the symbol) depends on the top
+    /// byte alone.
+    const fn new(table: &'static Sv8CanonicalTable) -> Self {
+        let rows = table.lengths;
+        let mut by_top_byte = [PrefixEntry::UNRESOLVED; 256];
+        let mut h = 0;
+        while h < 256 {
+            let low = (h as u16) << 8;
+            let row = selected_row(rows, low);
+            if row < rows.len() && row == selected_row(rows, low | 0xFF) && rows[row].length <= 8 {
+                let length = rows[row].length;
+                let bin = (low >> (16 - length as u32)) as i32;
+                let index = (rows[row].cum_index as i32 - bin).rem_euclid(256) as usize;
+                if index < table.symbols.len() {
+                    by_top_byte[h] = PrefixEntry {
+                        length,
+                        symbol: table.symbols[index],
+                    };
+                }
+            }
+            h += 1;
+        }
+        Self { table, by_top_byte }
+    }
+
+    /// Decode one symbol: same result, bit consumption and errors as
+    /// [`Sv8CanonicalTable::decode`] on the wrapped table.
+    #[inline]
+    pub(crate) fn decode(&self, reader: &mut Sv7BitReader<'_>) -> Result<i8> {
+        let peek = reader.peek16()?;
+        let hit = self.by_top_byte[usize::from(peek >> 8)];
+        if hit.length != 0 {
+            reader.consume_bits(hit.length)?;
+            return Ok(hit.symbol);
+        }
+        self.table.decode(reader)
+    }
+}
+
+/// First-byte lookups in [`SV8_CANONICAL_CATALOGUE`] order.
+static SV8_PREFIX_TABLES: [Sv8PrefixTable; 21] = [
+    Sv8PrefixTable::new(&SV8_BANDS_TABLE),
+    Sv8PrefixTable::new(&SV8_RES_1_TABLE),
+    Sv8PrefixTable::new(&SV8_RES_2_TABLE),
+    Sv8PrefixTable::new(&SV8_SCFI_1_TABLE),
+    Sv8PrefixTable::new(&SV8_SCFI_2_TABLE),
+    Sv8PrefixTable::new(&SV8_DSCF_1_TABLE),
+    Sv8PrefixTable::new(&SV8_DSCF_2_TABLE),
+    Sv8PrefixTable::new(&SV8_Q1_TABLE),
+    Sv8PrefixTable::new(&SV8_Q2_1_TABLE),
+    Sv8PrefixTable::new(&SV8_Q2_2_TABLE),
+    Sv8PrefixTable::new(&SV8_Q3_TABLE),
+    Sv8PrefixTable::new(&SV8_Q4_TABLE),
+    Sv8PrefixTable::new(&SV8_Q5_1_TABLE),
+    Sv8PrefixTable::new(&SV8_Q5_2_TABLE),
+    Sv8PrefixTable::new(&SV8_Q6_1_TABLE),
+    Sv8PrefixTable::new(&SV8_Q6_2_TABLE),
+    Sv8PrefixTable::new(&SV8_Q7_1_TABLE),
+    Sv8PrefixTable::new(&SV8_Q7_2_TABLE),
+    Sv8PrefixTable::new(&SV8_Q8_1_TABLE),
+    Sv8PrefixTable::new(&SV8_Q8_2_TABLE),
+    Sv8PrefixTable::new(&SV8_Q9UP_TABLE),
+];
+
+/// [`table_for_role`] returning the table's accelerated form: same
+/// role and context mapping, same `None` cases.
+pub(crate) fn prefix_table_for_role(
+    role: Sv8TableRole,
+    ctx: u8,
+) -> Option<&'static Sv8PrefixTable> {
+    use Sv8TableRole::*;
+    let slot = match (role, ctx) {
+        (Bands, _) => 0,
+        (Res, 0) => 1,
+        (Res, 1) => 2,
+        (Scfi, 0) => 3,
+        (Scfi, 1) => 4,
+        (Dscf, 0) => 5,
+        (Dscf, 1) => 6,
+        (Q1, _) => 7,
+        (Q2, 0) => 8,
+        (Q2, 1) => 9,
+        (Q3, _) => 10,
+        (Q4, _) => 11,
+        (Q5, 0) => 12,
+        (Q5, 1) => 13,
+        (Q6, 0) => 14,
+        (Q6, 1) => 15,
+        (Q7, 0) => 16,
+        (Q7, 1) => 17,
+        (Q8, 0) => 18,
+        (Q8, 1) => 19,
+        (Q9up, _) => 20,
+        _ => return None,
+    };
+    Some(&SV8_PREFIX_TABLES[slot])
 }
 
 /// SV8 §3.4 / §3.5 canonical Huffman table role tag.
@@ -683,6 +808,80 @@ mod tests {
         // q1 first row is length 3 per CSV (no length-1/2 rows).
         assert_eq!(SV8_Q1_TABLE.min_length(), 3);
         assert_eq!(SV8_Q1_TABLE.max_length(), 12);
+    }
+
+    const ALL_ROLES: [Sv8TableRole; 13] = [
+        Sv8TableRole::Bands,
+        Sv8TableRole::Res,
+        Sv8TableRole::Scfi,
+        Sv8TableRole::Dscf,
+        Sv8TableRole::Q1,
+        Sv8TableRole::Q2,
+        Sv8TableRole::Q3,
+        Sv8TableRole::Q4,
+        Sv8TableRole::Q5,
+        Sv8TableRole::Q6,
+        Sv8TableRole::Q7,
+        Sv8TableRole::Q8,
+        Sv8TableRole::Q9up,
+    ];
+
+    #[test]
+    fn prefix_table_for_role_mirrors_table_for_role() {
+        for role in ALL_ROLES {
+            for ctx in 0..4_u8 {
+                match (table_for_role(role, ctx), prefix_table_for_role(role, ctx)) {
+                    (Some(plain), Some(fast)) => {
+                        assert!(core::ptr::eq(plain, fast.table), "{role:?} ctx {ctx}");
+                    }
+                    (None, None) => {}
+                    _ => panic!("{role:?} ctx {ctx}: role mappings disagree"),
+                }
+            }
+        }
+        for (plain, fast) in SV8_CANONICAL_CATALOGUE.iter().zip(SV8_PREFIX_TABLES.iter()) {
+            assert!(core::ptr::eq(*plain, fast.table));
+        }
+    }
+
+    /// Walk-decode and lookup-decode every possible 16-bit peek on all
+    /// 21 tables: same symbol, same bit consumption, same error.
+    #[test]
+    fn prefix_lookup_matches_row_walk_for_every_peek() {
+        for fast in SV8_PREFIX_TABLES.iter() {
+            let name = fast.table.name;
+            let mut resolved = 0;
+            for peek in 0..=u16::MAX {
+                let [a, b] = peek.to_be_bytes();
+                let bytes = [a, b, 0x3C, 0xA5];
+                let mut walk_reader = Sv7BitReader::new(&bytes);
+                let mut fast_reader = Sv7BitReader::new(&bytes);
+                let walked = fast.table.decode(&mut walk_reader);
+                let looked = fast.decode(&mut fast_reader);
+                match (&walked, &looked) {
+                    (Ok(x), Ok(y)) => assert_eq!(x, y, "{name} peek {peek:#06x}"),
+                    (Err(Error::HuffmanNoMatch), Err(Error::HuffmanNoMatch)) => {}
+                    other => panic!("{name} peek {peek:#06x}: {other:?}"),
+                }
+                assert_eq!(
+                    walk_reader.bits_remaining(),
+                    fast_reader.bits_remaining(),
+                    "{name} peek {peek:#06x}"
+                );
+                if fast.by_top_byte[usize::from(a)].length != 0 {
+                    resolved += 1;
+                }
+            }
+            assert!(resolved > 32_768, "{name}: only {resolved} peeks resolved");
+        }
+    }
+
+    #[test]
+    fn prefix_lookup_reports_end_of_input_like_the_walk() {
+        let fast = prefix_table_for_role(Sv8TableRole::Q5, 0).unwrap();
+        let mut r = Sv7BitReader::new(&[0xFF]);
+        assert!(matches!(fast.decode(&mut r), Err(Error::UnexpectedEof)));
+        assert_eq!(r.bits_remaining(), 8);
     }
 
     #[test]
