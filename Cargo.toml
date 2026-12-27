@@ -14,7 +14,7 @@ keywords = ["multimedia", "audio", "musepack", "mpc", "codec"]
 categories = ["multimedia::encoding", "multimedia::audio"]
 
 [dependencies]
-oxideav-core = "0.1"
+oxideav-core = "0.3"
 
 [[bench]]
 name = "decode_speed"
